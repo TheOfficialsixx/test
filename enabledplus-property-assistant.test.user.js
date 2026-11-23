@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Enabled+ Property Assistant TEST
 // @namespace    sixx.enabledplus.tools.test
-// @version      0.7.33
+// @version      0.7.43
 // @description  Read-only history warnings, duplicate candidates, automatic property checks and Canadian distance estimates.
 // @author       Montana (Sixx)
 // @match        https://www.enabledplus.com/Lead*
@@ -12,6 +12,7 @@
 // @match        https://www.realtor.com/realestateandhomes-detail/*
 // @match        https://www.google.com/maps/*
 // @match        https://www.google.com/search*
+// @match        https://sfplanninggis.org/pim/*
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -25,6 +26,8 @@
 // @connect      www.redfin.com
 // @connect      www.redfin.ca
 // @connect      www.realtor.com
+// @connect      services5.arcgis.com
+// @connect      sfplanninggis.org
 // ==/UserScript==
 
 // Made by Montana. Provided for authorized internal review and testing.
@@ -38,8 +41,7 @@
   const esc=v=>clean(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const LISTINGS_KEY='sixx-property-listings-test-v1', LISTING_TTL=15*60*1000;
   const ROUTES_KEY='sixx-property-routes-test-v1', REQUESTS_KEY='sixx-property-route-requests-test-v1';
-  const PROPERTY_TABS_KEY='sixx-property-auto-tabs-v1', PROPERTY_JOBS_KEY='sixx-property-tab-jobs-v1';
-  const PROPERTY_SOURCE_KEY='sixx-property-selected-source-v1';
+  const PROPERTY_TABS_KEY='sixx-property-auto-tabs-v2', PROPERTY_JOBS_KEY='sixx-property-tab-jobs-v1';
   const THEME_KEY='sixx-property-theme-v1';
   const THEMES={
     destiny:{label:'Destiny Neon',bg:'#100d20',surface:'#1c162d',field:'#120f21',text:'#f7f1ff',muted:'#dccfe5',accent:'#77e6ee',pink:'#f798d5',border:'#705273',button:'#34203f',hover:'#4c2957',heading:'#ffe2ab',header:'#241238',warning:'#ffd390',danger:'#ff8caa',dangerBg:'#321426',success:'#77ead0',successBg:'#102c2b'},
@@ -170,25 +172,47 @@
   function watchValue(key,callback){try{if(typeof GM_addValueChangeListener==='function')GM_addValueChangeListener(key,callback);}catch{startupIssues.add('Live tab updates unavailable; results checked periodically');}}
   function propertyJobs(){const storedPropertyRequests=savedValue(PROPERTY_JOBS_KEY,[]);return Array.isArray(storedPropertyRequests)?storedPropertyRequests.filter(j=>j&&typeof j.token==='string'&&Number.isFinite(j.started)&&Date.now()-j.started<LISTING_TTL&&Date.now()>=j.started):[];}
   function updatePropertyJob(token,status){const requestsToUpdate=propertyJobs();const job=requestsToUpdate.find(j=>j.token===token);if(job){job.status=status;saveValue(PROPERTY_JOBS_KEY,requestsToUpdate);}}
-  function propertyJobAllowed(job){const selected=savedValue(PROPERTY_SOURCE_KEY,'');return !!job&&(job.manual||(savedValue(PROPERTY_TABS_KEY,false)===true&&(!selected||{zillow:'Zillow',redfin:'Redfin',realtor:'Realtor.com'}[selected]===job.source)));}
-  function openPropertyTabs(manual=false){
-    if(!lead||!panel||(!manual&&savedValue(PROPERTY_TABS_KEY,false)!==true))return;
+  function propertyJobAllowed(job){return !!job&&(job.manual||savedValue(PROPERTY_TABS_KEY,true)===true);}
+  function knownListingUrl(records,address,source,now){
+    const identity=listingIdentity(address);if(!identity||!Array.isArray(records))return '';
+    const known=records.filter(r=>r&&r.source===source&&r.identity===identity&&listingIdentity(r.address)===identity&&Number.isFinite(r.readAt)&&r.readAt<=now&&now-r.readAt<7*86400000&&listingSource(r.url)===source).sort((a,b)=>b.readAt-a.readAt)[0];
+    if(!known)return '';
+    try{const url=new URL(known.url);if(url.username||url.password)return '';url.hash='';url.search='';return url.href;}catch{return '';}
+  }
+  function openPropertyTabs(manual=false,sourceOverride=''){
+    if(!lead||!panel||(!manual&&savedValue(PROPERTY_TABS_KEY,true)!==true))return;
     const address=clean(panel.querySelector('#spa-address')?.value),identity=listingIdentity(address);
     const status=panel.querySelector('#spa-tabs-status');
     const tell=text=>{if(status)status.textContent=text;};
     if(!identity||lead.uncertain){tell('Check the physical address first.');return;}
     if(typeof GM_openInTab!=='function'){tell('Tab permission unavailable. Save the updated script and approve Tampermonkey’s tab permission.');return;}
-    const key=panel.querySelector('#spa-source')?.value,source={zillow:'Zillow',redfin:'Redfin',realtor:'Realtor.com'}[key];
-    if(!source){tell('Select Zillow, Redfin or Realtor.com for automatic checking.');return;}
+    const key=sourceOverride||(/\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/i.test(address)?'redfin':'zillow'),source={zillow:'Zillow',redfin:'Redfin',realtor:'Realtor.com'}[key];
+    if(!source)return;
     const results=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now());
     if(!manual&&results.some(s=>s.source===source&&s.result)){tell(source+' already verified.');return;}
-    const recentPropertyRequests=propertyJobs();if(!manual&&recentPropertyRequests.some(j=>j.identity===identity&&j.source===source&&j.status!=='Tab could not open')){tell(source+' already opened. Use Verify if needed.');return;}
+    const recentPropertyRequests=propertyJobs(),existing=recentPropertyRequests.find(j=>j.identity===identity&&j.source===source&&!/^(Tab could not open|Lead changed; check cancelled|Automatic tabs switched off)$/.test(j.status));if(!manual&&existing){return existing.token;}
     // Limit unattended tab creation across leads, not just on this page.
-    if(!manual&&recentPropertyRequests.filter(j=>!j.manual).length>=3){tell('Automatic tab limit reached. Use Verify if needed.');return;}
+    if(!manual&&recentPropertyRequests.filter(j=>!j.manual&&Date.now()-j.started<60000&&/^(Opening search|Reading listing|Waiting for matching property details)$/.test(j.status)).length>=3){tell('Waiting for a background-check slot.');return;}
     const token=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
-    const job={token,identity,address,source,started:Date.now(),manual,status:'Opening search'};
+    // A previously matched URL can be revisited directly. Its old property type
+    // is still expired until this visit reads and matches the listing again.
+    const known=knownListingUrl(savedValue(LISTINGS_KEY,[]),address,source,Date.now());
+    const job={token,identity,address,source,started:Date.now(),manual,autoFallback:!!sourceOverride,status:known?'Reading listing':'Opening search'};
     if(!saveValue(PROPERTY_JOBS_KEY,[...recentPropertyRequests,job].slice(-30))){tell('Could not save tab request. No tab opened.');return;}
-    try{GM_openInTab(searchUrl(key,address)+'#sixx-property-job='+encodeURIComponent(token),{active:false,insert:true,setParent:true});tell(source+' check opened. Matching results return here.');}
+    try{const tab=GM_openInTab((known||searchUrl(key,address))+'#sixx-property-job='+encodeURIComponent(token),{active:false,insert:true,setParent:true});tell(source+' checking in background.');
+      if(!manual&&tab?.close){const finish=()=>{
+        const job=propertyJobs().find(j=>j.token===token);
+        const verified=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).filter(s=>s.result);
+        if(verified.length){updatePropertyJob(token,verified.some(s=>s.source===source)?'Matched':'Verified by another source');try{tab.close();}catch{}return;}
+        if(job&&!propertyJobAllowed(job)){updatePropertyJob(token,'Automatic tabs switched off');try{tab.close();}catch{}return;}
+        if(job&&clean(panel?.querySelector('#spa-address')?.value)!==address){updatePropertyJob(token,'Lead changed; check cancelled');try{tab.close();}catch{}return;}
+        if(!job||clean(panel?.querySelector('#spa-address')?.value)!==address||Date.now()-job.started>=60000||!/^(Opening search|Reading listing|Waiting for matching property details)$/.test(job.status)){
+          try{tab.close();}catch{}if(job&&Date.now()-job.started>=60000)updatePropertyJob(token,'Background check timed out; use Verify');return;
+        }
+        setTimeout(finish,1000);
+      };setTimeout(finish,1000);}
+      return token;
+    }
     catch{updatePropertyJob(token,'Tab could not open');tell(source+' tab could not open.');}
   }
   // Pure functions are also exercised by the local test suite.
@@ -208,7 +232,7 @@
     }).join(' ');
   }
   function postal(value) { const s=clean(value).toUpperCase(); return /^[A-Z]\d[A-Z]\s?\d[A-Z]\d$/.test(s)?s.replace(/\s/g,''):s.replace(/-\d{4}$/,''); }
-  function cleanLeadName(value){return clean(value).replace(/\s+[+*]+\s*$/,'').trim();}
+  function cleanLeadName(value){return clean(value).replace(/\s*[+*]+\s*$/,'').trim();}
   function distanceFallbackQueries(address){
     const code=String(address).match(/\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/i)?.[0];
     const tail=String(address).split(',').slice(1).join(',');
@@ -237,7 +261,7 @@
     const exact=places.find(p=>geocodeMatches(p,address));
     if(exact)return {place:exact,precision:'address'};
     const parts=String(address).split(','),street=clean(parts[0]);
-    const house=street.match(/^(\d+[A-Z]?)\s+(.+)$/i);
+    const house=street.match(/^(\d+[A-Z]?(?:-\d+[A-Z]?)?)\s+(.+)$/i);
     if(!house||hasExplicitUnit(street))return null;
     const city=clean(parts[1]).replace(/\s+(?:ON|Ontario)\b.*$/i,'').toLowerCase();
     if(!city)return null;
@@ -246,32 +270,93 @@
       if(!a||a.country_code!=='ca'||!a.road||normAddress(a.road)!==normAddress(house[2]))return false;
       // A different house number is not an approximation of this house.
       if(a.house_number&&clean(a.house_number).toLowerCase()!==house[1].toLowerCase())return false;
-      if(![a.city,a.town,a.village,a.municipality].some(v=>clean(v).toLowerCase()===city))return false;
+      if(![a.city,a.town,a.village,a.municipality,a.suburb].some(v=>clean(v).toLowerCase()===city))return false;
       return /^(?:Ontario|ON)$/i.test(clean(a.state))||a['ISO3166-2-lvl4']==='CA-ON';
     });
     // Ambiguous map locations must not be arbitrarily selected.
     if(candidates.length!==1)return null;
-    return {place:candidates[0],precision:'street'};
+    return {place:candidates[0],precision:candidates[0].address.house_number?'address-review':'street',returnedPostal:candidates[0].address.postcode||''};
   }
   function phone(value) { if (/[x*•]/i.test(value)) return ''; const s=String(value||'').replace(/\D/g,''); return s.length===11&&s[0]==='1'?s.slice(1):s.length===10?s:''; }
   function normAddress(value) {
-    const words={st:'street',rd:'road',ave:'avenue',dr:'drive',blvd:'boulevard',ln:'lane',ct:'court',cir:'circle',cres:'crescent',ter:'terrace',pkwy:'parkway',pl:'place',hwy:'highway',apt:'unit',ste:'suite',n:'north',s:'south',e:'east',w:'west'};
-    return clean(value).toLowerCase().replace(/#/g,' unit ').replace(/[.,]/g,'').split(/\s+/).map(x=>words[x]||x).join(' ');
+    const words={st:'street',str:'street',rd:'road',ave:'avenue',av:'avenue',avenu:'avenue',dr:'drive',blvd:'boulevard',boul:'boulevard',ln:'lane',ct:'court',crt:'court',cir:'circle',circ:'circle',cres:'crescent',ter:'terrace',terr:'terrace',pkwy:'parkway',pky:'parkway',pl:'place',hwy:'highway',trl:'trail',sq:'square',pt:'point',pvt:'private',gdns:'gardens',grv:'grove',hts:'heights',hl:'hill',hls:'hills',rdg:'ridge',xing:'crossing',expy:'expressway',fwy:'freeway',tpke:'turnpike',ctr:'center',centre:'center',apt:'unit',apartment:'unit',ste:'suite',n:'north',s:'south',e:'east',w:'west',ne:'northeast',nw:'northwest',se:'southeast',sw:'southwest'};
+    const tokens=clean(value).toLowerCase().replace(/[‘’]/g,"'").replace(/[‐‑–]/g,'-').replace(/#/g,' unit ').replace(/[.,]/g,'').split(/\s+/);
+    // St before a proper street name is Saint, not the Street suffix.
+    // Preserve the suffix meaning in Main St and named-letter streets such as N St.
+    const nameStart=/^\d+[a-z]?(?:-\d+[a-z]?)?$/.test(tokens[0])?(/^(?:n|s|e|w|ne|nw|se|sw|north|south|east|west|northeast|northwest|southeast|southwest)$/.test(tokens[1])?2:1):-1;
+    return tokens.map((x,i)=>x==='st'&&i===nameStart&&tokens[i+1]&&!words[tokens[i+1]]?'saint':words[x]||x).join(' ');
   }
   function compareCandidate(row,lead) {
     const differences=[];
-    if (!lead.lastName || !row.LastName || clean(row.LastName).toLowerCase()!==lead.lastName.toLowerCase()) differences.push('last name');
+    const first=clean(lead.nameParts?.first||lead.firstName),last=clean(lead.nameParts?.last||lead.lastName);
+    const mine=cleanLeadName(lead.name||first+' '+last).toLowerCase();
+    const theirsName=cleanLeadName(clean(row.FirstName)+' '+clean(row.LastName)).toLowerCase();
+    if (!mine || !(lead.name||first&&last) || !clean(row.FirstName) || !clean(row.LastName) || mine!==theirsName) differences.push('full name missing or different');
     if (!lead.street || !row.Address || normAddress(row.Address)!==normAddress(lead.street)) differences.push('address / unit');
-    if (!lead.zip || !row.Zip || postal(row.Zip)!==postal(lead.zip)) differences.push('ZIP / postal code');
+    const knownPostals=[lead.zip,...(!lead.uncertain&&lead.physicalZip?[lead.physicalZip]:[])].filter(Boolean).map(postal);
+    if (!row.Zip || !knownPostals.includes(postal(row.Zip))) differences.push('ZIP / postal code');
     const theirs=[row.Phone,row.CellPhone,row.WorkPhone].map(phone).filter(Boolean);
     if (!lead.phones.length || !lead.phones.some(p=>theirs.includes(p))) differences.push('phone missing or different');
     return {id:String(row.LeadID),strong:!differences.length,differences};
   }
+  function duplicateIdentityLead(rows,current){
+    if(current.phones.length)return current;
+    const own=rows.filter(r=>r&&String(r.LeadID)===String(current.id)).map(r=>{
+      const phones=[...new Set([r.Phone,r.CellPhone,r.WorkPhone].map(phone).filter(Boolean))];
+      const enriched={...current,phones};
+      return phones.length&&compareCandidate(r,enriched).strong?enriched:null;
+    }).filter(Boolean);
+    // Never borrow a candidate's phone or infer it from a name/address-only match.
+    return own.length===1?own[0]:current;
+  }
   function centralGta(region) { const text=clean(region).replace(/[–—_-]/g,' '); return /\b(?:central\s*gta|gta\s*:?\s*central)\b/i.test(text) && !easternGta(text); }
   function easternGta(region) {return /\b(?:(?:east|eastern)\s*(?:gta|toronto)|(?:gta|toronto)\s*:?\s*(?:east|eastern))\b/i.test(clean(region).replace(/[–—_-]/g,' '));}
   function ambiguousToronto(region) {return /\b(?:toronto|gta)\b/i.test(region)&&!centralGta(region)&&!easternGta(region);}
-  function effectiveRegion(region) {return region;}
+  function effectiveRegion(region) {
+    // Enabled+ includes the signed-in agent before the final separator.
+    return clean(region).split(/\s+\|\s+/).map(part=>/^@/.test(part)?part.split(' - ').at(-1):part).filter((v,i,a)=>v&&a.indexOf(v)===i).join(' | ');
+  }
   function gtaMarket(region) {return /\b(?:toronto|gta|greater\s+toronto(?:\s+area)?)\b/i.test(clean(region).replace(/[–—_-]/g,' '))||centralGta(region);}
+  function territoryFromColor(color){
+    const value=clean(color).toLowerCase().replace(/\s+/g,'');
+    return ['blue','#0000ff','rgb(0,0,255)'].includes(value)?'Central GTA':['green','#008000','rgb(0,128,0)'].includes(value)?'Eastern GTA':'';
+  }
+  function captureTerritories(doc=document){
+    const market=effectiveRegion(doc.querySelector('input[id$="_radcmbStores_Input"]')?.value||doc.querySelector('#selectedstorename')?.textContent||'');
+    if(!gtaMarket(market))return;
+    let records={};try{records=JSON.parse(localStorage.getItem('sixx-gta-territories-v1')||'{}');}catch{}
+    for(const a of doc.querySelectorAll('a[href*="LeadLockHandler"]')){
+      const id=new URL(a.getAttribute('href'),location.origin).searchParams.get('L');
+      const city=a.closest('table')?.rows?.[1]?.cells?.[0];
+      const territory=territoryFromColor(city?.style.color);
+      if(id&&territory)records[id]={territory,at:Date.now(),source:'calendar city color'};
+    }
+    records=Object.fromEntries(Object.entries(records).filter(([,r])=>Date.now()-r.at<86400000).slice(-1000));
+    try{localStorage.setItem('sixx-gta-territories-v1',JSON.stringify(records));}catch{}
+  }
+  function leadTerritory(id,region){
+    if(!gtaMarket(region))return '';
+    if(/\b(?:east|eastern|north|northern)\b/i.test(region))return region;
+    if(centralGta(region))return 'Central GTA';
+    try{const r=JSON.parse(localStorage.getItem('sixx-gta-territories-v1')||'{}')[id];if(r&&Date.now()-r.at<86400000)return r.territory;}catch{}
+    return '';
+  }
+  function distanceEligible(current){return !!current&&canadianLead(current)&&centralGta(current.territory||current.region);}
+  const territoryLookups=new Map();
+  async function discoverTerritory(){
+    if(!lead||!gtaMarket(lead.region)||lead.territory)return;
+    const id=lead.id,previous=territoryLookups.get(id);
+    if(previous&&(previous.pending||previous.retryAt>Date.now()))return;
+    const lookup={pending:true,retryAt:Date.now()+60000};territoryLookups.set(id,lookup);
+    const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),15000);
+    try{
+      const response=await fetch('/WebForms/AppointmentCalendar.aspx',{credentials:'same-origin',signal:abort.signal});
+      if(!response.ok)return;
+      captureTerritories(new DOMParser().parseFromString(await response.text(),'text/html'));
+      lookup.retryAt=Date.now()+300000;
+      if(lead?.id===id&&leadTerritory(id,lead.region))schedule();
+    }catch{}finally{clearTimeout(timer);lookup.pending=false;}
+  }
   function canadianLead(current){
     const code=clean(current.zip),address=clean(current.address);
     if(/^\d{5}(?:-\d{4})?$/.test(code))return false;
@@ -287,11 +372,11 @@
   function listingIdentity(address) {
     const code=[...String(address).matchAll(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].at(-1)?.[0];
     const street=clean(String(address).split(',')[0]);
-    return code&&/^\d+[A-Z-]?\s/i.test(street)?normAddress(street)+'|'+postal(code):'';
+    return code&&/^\d+[A-Z]?(?:-\d+[A-Z]?)?\s/i.test(street)?normAddress(street)+'|'+postal(code):'';
   }
   function parseRedfinFacts(address,rows,facts,url,now) {
-    const propertyRows=rows.map(clean).filter(s=>/\bProperty Type\s*$/i.test(s));
-    const types=[...new Set(propertyRows.map(s=>clean(s.replace(/\bProperty Type\s*$/i,''))))];
+    const propertyRows=rows.map(clean).filter(s=>/Property Type\s*$/i.test(s));
+    const types=[...new Set(propertyRows.map(s=>clean(s.replace(/Property Type\s*$/i,''))))];
     const styles=facts.filter(s=>/^Style\s*:/i.test(s)).map(s=>clean(s.replace(/^Style\s*:/i,'')));
     const developments=facts.filter(s=>/^(?:Subdivision(?: Name)?|Development(?: Name)?|Community Name|HOA Name|Association Name)\s*:/i.test(s)).map(clean);
     const identity=listingIdentity(address);
@@ -307,7 +392,7 @@
   }
   function parseVisibleListing(address,types,details,url,now) {
     const source=listingSource(url),identity=listingIdentity(address);
-    const values=[...new Set(types.map(clean).filter(v=>/^(?:condo(?:minium)?|town\s*(?:house|home)|single[ -]?family(?: residential| home| residence)?|multi[ -]?family(?: home)?|apartment|manufactured(?: home)?|mobile(?: home)?|manufactured\s*\/\s*mobile|co[ -]?op|duplex|triplex|land|vacant land)(?:s)?$/i.test(v)))];
+    const values=[...new Set(types.map(propertyLabel).filter(v=>/^(?:condo(?:minium)?|town\s*(?:house|home)|single[ -]?family(?: residential| home| residence)?|multi[ -]?family(?: home)?|apartment|manufactured(?: home)?|mobile(?: home)?|manufactured\s*\/\s*mobile|co[ -]?op|duplex|triplex|land|vacant land)(?:s)?$/i.test(v)))];
     if(!source||!identity||values.length!==1)return null;
     return {identity,address:clean(address),type:values[0],style:'',development:details.filter(s=>/^(?:Subdivision(?: Name)?|Development(?: Name)?|Community Name|HOA Name|Association Name)\s*:/i.test(s)).map(clean).join('; '),url,source,readAt:now};
   }
@@ -320,6 +405,7 @@
     if(/^single[ -]?family(?: residential| home| residence)?$/i.test(v))return 'Single family home';
     if(/^town\s*(?:house|home)$/i.test(v))return 'Townhouse';
     if(/^condo(?:minium)?$/i.test(v))return 'Condo';
+    if(/^(?:manufactured\s*(?:home|housing|on land)|mobile\s*\/\s*manufactured(?:\s+home)?|manufactured\s*\/\s*mobile(?:\s+home)?)$/i.test(v))return 'Manufactured home';
     return v;
   }
   function structuredHousing(data,url,address,now){
@@ -377,13 +463,15 @@
     if(notesHint)sources.push('lead notes');
     return {show:sources.length>0&&!hasExplicitUnit(address),sources};
   }
-  function propertyCheckSummary(records,state){
+  function propertyCheckSummary(records,state,leadType=''){
     const types=[...new Set(records.map(r=>propertyLabel(r.type).toLowerCase()))];
     const statuses=Object.values(state?.statuses||{});
     const mismatch=statuses.some(s=>/^Address mismatch/.test(s));
     if(types.length>1)return {label:'Property types disagree · Review',warning:'Property types disagree · Review'};
-    if(mismatch)return {label:records.length?'Matched source · Other address differs':'Address mismatch · Review',warning:'Listing address differs · Review'};
-    if(records.length)return {label:'Verified listing · '+propertyLabel(records[0].type),warning:''};
+    if(records.length)return {label:propertyLabel(records[0].type)+' · Verified via '+[...new Set(records.map(r=>r.source||'listing'))].join(', '),warning:mismatch?'Other listing address differs · Review':''};
+    if(statuses.some(s=>s==='Checking'||s==='Queued'))return {label:'Checking property…',warning:mismatch?'Listing address differs · Review':''};
+    if(leadType)return {label:propertyLabel(leadType)+' · Lead only, unverified',warning:mismatch?'Listing address differs · Review':''};
+    if(mismatch)return {label:'Address mismatch · Review',warning:'Listing address differs · Review'};
     if(statuses.some(s=>s==='Checking'||s==='Queued'))return {label:'Checking property type…',warning:''};
     return {label:'Unavailable · Property type unverified',warning:''};
   }
@@ -415,7 +503,7 @@
   function readAppointmentHistory(){
     const rows=[...document.querySelectorAll('.history tr')].map(row=>{
       const date=row.querySelector('.datecolumn'),result=row.querySelector('.historycolumn'),by=row.querySelector('.donebycolumn');
-      return date&&result&&by?{dateText:clean(date.textContent),history:clean(result.textContent),doneBy:clean(by.textContent)}:null;
+      return date&&result?{dateText:clean(date.textContent),history:clean(result.textContent),doneBy:clean(by?.textContent)}:null;
     }).filter(Boolean);
     return historyResults(rows);
   }
@@ -429,28 +517,33 @@
     let bubble=panel.querySelector('#spa-history-bubble');if(!bubble){bubble=document.createElement('button');bubble.id='spa-history-bubble';bubble.type='button';panel.querySelector('.spa-heading').append(bubble);}
     bubble.hidden=!total;bubble.textContent='History review · '+total;bubble.setAttribute('aria-label',total+' appointment result flags. Open history review');
     bubble.onclick=()=>{if(panel.dataset.mini==='true')panel.querySelector('[data-action=mini]').click();const section=panel.querySelector('#spa-history')?.closest('details');if(section)section.open=true;panel.querySelector('#spa-history')?.scrollIntoView({block:'nearest'});};
+    let urgent=panel.querySelector('#spa-history-priority');
+    if(!urgent){urgent=document.createElement('div');urgent.id='spa-history-priority';panel.prepend(urgent);}
+    urgent.hidden=!total;panel.dataset.historyAlert=String(!!total);
+    renderHistoryPings(urgent,result.rows,bubble);
+    applySectionOrder();
     const summary=result.loadedCount?`${result.notHomes.length} Not Home · ${result.noDemos.length} No Demo · ${result.demoNoSales.length} Demo No Sale`:'History unavailable or no readable rows. Review the original history; this is not clearance.';
-    box.innerHTML='<p><strong>'+esc(summary)+'</strong></p><div class="spa-history-scroll" role="region" aria-label="History issues and guidance" tabindex="0">'+
+    box.innerHTML='<p><strong>'+esc(summary)+'</strong></p><details><summary>Results &amp; guidance</summary><div class="spa-history-scroll" role="region" aria-label="History issues and guidance" tabindex="0">'+
       historyGuidance(result).map(text=>'<p class="status">'+esc(text)+'</p>').join('')+
       (result.rows.length?'<small>Read directly from this lead. Dates are history-entry dates; full result notes remain in the original lead history.</small>'+result.rows.map(r=>'<p class="status"><strong>'+esc(r.history)+'</strong><br>'+esc(r.dateText)+'<br><small>'+esc(r.doneBy)+'</small></p>').join(''):result.loadedCount?'<p>No matching outcomes in the readable history. This is not confirmation clearance.</p>':'<p>Waiting for readable history on the lead.</p>')+
-      '</div><details><summary>Guidance sources</summary><small>Based on the saved company guidance reviewed September 8, 2026 and your Not Home tool. Open the current guides if instructions have changed; unresolved cases need leader review.</small><div class="row"><a href="https://confirmdailycalender.netlify.app/not-home-guide" target="_blank" rel="noopener noreferrer">Not Home confirmation guide</a><a href="https://confirmdailycalender.netlify.app/not-home-reply-guide" target="_blank" rel="noopener noreferrer">Not Home reply guide</a></div></details><button type="button" data-open-history>Open Appointment History tool (optional)</button>';
+      '</div></details><details><summary>Guidance sources</summary><small>Based on the saved company guidance reviewed September 8, 2026 and your Not Home tool. Open the current guides if instructions have changed; unresolved cases need leader review.</small><div class="row"><a href="https://confirmdailycalender.netlify.app/not-home-guide" target="_blank" rel="noopener noreferrer">Not Home confirmation guide</a><a href="https://confirmdailycalender.netlify.app/not-home-reply-guide" target="_blank" rel="noopener noreferrer">Not Home reply guide</a></div></details><button type="button" data-open-history>Open Appointment History tool (optional)</button>';
     box.onclick=e=>{if(e.target.closest?.('[data-open-history]'))openOriginalHistory();};
   }
   function headerSummary(current,distance) {
     const km=distance?.km;
     const types=[...new Set((current.listingTypes||[]).map(propertyLabel).filter(Boolean))];
     const label=types.length>1?'Property types differ':types[0]||current.type||'Property type unverified';
-    const property=types.length?titleCase(label):current.type?titleCase(label)+' (lead only)':label;
-    return {title:canadianLead(current)?'Canada · '+(Number.isFinite(km)?km.toFixed(1)+' km':distance?.error?'unavailable':'checking…'):titleCase(current.name)||'Property Assistant',
-      detail:canadianLead(current)?(Number.isFinite(km)?['street','postal','city'].includes(distance.precision)?(distance.precision==='street'?'Street estimate · Verify route':distance.precision==='postal'?'Postal-area estimate · Verify house':'City-area estimate · Verify house'):(distance.estimated?'Estimated drive':'Maps distance')+(gtaMarket(current.region)?' · '+(km>150?'Above Central cutoff':km>147?'Near Central cutoff':'Below Central cutoff'):' · From Mississauga'):distance?.error?'Lookup unavailable':'Checking distance…'):[current.region||'Region unknown',property].join(' · '),
-      over:canadianLead(current)&&gtaMarket(current.region)&&Number.isFinite(km)&&km>150&&!['street','postal','city'].includes(distance.precision)};
+    const property=current.propertyCheck?.label||(types.length?titleCase(label):current.type?titleCase(propertyLabel(current.type))+' · Lead only, unverified':label);
+    return {title:effectiveRegion(current.region)||'Region unavailable',
+      detail:distanceEligible(current)?(Number.isFinite(km)?km.toFixed(1)+' km · '+(['address-review','street','postal','city'].includes(distance.precision)?(distance.precision==='address-review'?'Postal differs · Verify address':distance.precision==='street'?'Street estimate · Verify route':distance.precision==='postal'?'Postal-area estimate · Verify house':'City-area estimate · Verify house'):(distance.estimated?'Estimated drive':'Maps distance')+(gtaMarket(current.region)?' · '+(km>150?'Above Central cutoff':km>147?'Near Central cutoff':'Below Central cutoff'):' · From Mississauga')):distance?.error?'Lookup unavailable':'Checking distance…'):property,
+      over:distanceEligible(current)&&gtaMarket(current.region)&&Number.isFinite(km)&&km>150&&!['address-review','street','postal','city'].includes(distance.precision)};
   }
   function distanceStatus(km) { return !Number.isFinite(km)||km<0?'unknown':km>150?'over':km>147?'near':'within'; }
   function typeComparison(a,b) {
     const type=v=>/town\s*(?:home|house)/i.test(v)?'town':/condo/i.test(v)?'condo':/single[ -]?family|^sf$/i.test(v)?'single':/multi[ -]?family|duplex|triplex/i.test(v)?'multi':/manufactured|mobile/i.test(v)?'mobile':'';
     const x=type(a),y=type(b);
     if(!x||!y)return {tone:'',text:'Property type not fully identified; review manually.'};
-    if(x===y)return {tone:'green',text:'Property-type labels agree (manually compared).'};
+    if(x===y)return {tone:'green',text:'Property-type labels agree.'};
     if([x,y].includes('condo'))return {tone:'',text:'Condo describes ownership and may coexist with building-type labels; review rather than assuming a mismatch.'};
     return {tone:'red',text:'Different property-type labels: review the source and Enabled+ before proceeding.'};
   }
@@ -461,16 +554,23 @@
     return 'https://www.google.com/search?q='+encodeURIComponent('site:'+domains[source]+' '+address);
   }
   function physicalAddress(street,cityLine,notes) {
-    const hits=[...notes.matchAll(/\b(?:real|actual|original|physical|correct)\s+(?:zip|postal)(?:\s+code)?\s*(?:is\s*)?[:=#-]?\s*([A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].map(m=>m[1].toUpperCase());
-    for(const m of notes.matchAll(/\bzip(?:\s+code)?\s+(?:was\s+)?changed\s+from\s+(\d{5})\s+to\s+\d{5}/gi)) hits.push(m[1]);
+    const hits=[...notes.matchAll(/\b(?:real|actual|original|physical|correct)\s+(?:zip|postal)(?:\s*code)?\s*(?:is\s*)?[:=#-]?\s*([A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].map(m=>m[1].toUpperCase());
+    for(const m of notes.matchAll(/\b(?:zip|postal)(?:\s*code)?\s+(?:was\s+)?changed\s+from\s+([A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\s+to\s+(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)/gi)) hits.push(m[1]);
     const unique=[...new Set(hits.map(postal))];
     const routing=unique.length>0||/(?:zip|postal)[^.\n]{0,45}(?:changed|capacity|routing|do not change)|do not change[^.\n]{0,25}(?:zip|postal)/i.test(notes);
     const strip=cityLine.replace(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi,'').trim();
-    return {routing,uncertain:routing&&unique.length!==1,address:clean(street+', '+(routing?strip:cityLine)+(routing&&unique.length===1?' '+hits[0]:''))};
+    return {routing,physicalZip:unique.length===1?unique[0]:postal(cityLine.match(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/i)?.[0]||''),uncertain:routing&&unique.length!==1,address:clean(street+', '+(routing?strip:cityLine)+(routing&&unique.length===1?' '+hits[0]:''))};
   }
   let panel,identity='',generation=0,controller,lead,windowSync=false,saveTimer,scanTimer;
   const distances=new Map();
   const HISTORY_SOUND_KEY='sixx-property-history-sound-v1';
+  function renderHistoryPings(urgent,rows,bubble){
+    const counts=historyResults(rows);
+    const labels=[counts.notHomes.length?'Not Home ×'+counts.notHomes.length:'',counts.noDemos.length?'No Demo ×'+counts.noDemos.length:'',counts.demoNoSales.length?'Demo No Sale ×'+counts.demoNoSales.length:''].filter(Boolean);
+    urgent.innerHTML=labels.length?'<button type="button" class="spa-alert-strip" aria-label="Appointment history warnings: '+esc(labels.join(', '))+'. Open dates and guidance" title="Open history dates and guidance">'+labels.map(label=>'<strong>'+esc(label)+'</strong>').join('<span aria-hidden="true">·</span>')+'</button>':'';
+    urgent.hidden=!labels.length;
+    urgent.onclick=()=>{bubble?.onclick?.();const details=panel?.querySelector('#spa-history details');if(details)details.open=true;};
+  }
   let historyAlarmKey='',historyAcknowledged='',historySoundTimer=null,historyAudio=null,historyTone=null;
   function historySoundEnabled(){return savedValue(HISTORY_SOUND_KEY,false)===true;}
   function historySoundAllowed(){return !!historyAlarmKey&&historyAlarmKey!==historyAcknowledged&&historySoundEnabled()&&!document.hidden&&document.hasFocus();}
@@ -531,9 +631,9 @@
     let calendarRecord;try{calendarRecord=JSON.parse(localStorage.getItem('sixx-calendar-consultant-v1')||'null');}catch{}
     const summaryConsultant=consultantFromPairs(consultantPairs);
     const consultant=summaryConsultant||(validCalendarAssignment(calendarRecord,id,Date.now())?calendarRecord.name:'');
-    const region=[...new Set(['.lead-attribute.sales-region','.lead-attribute.store','#selectedstorename','input[name="SalesRegion"]','input[name="Territory"]'].map(s=>read([s])).filter(Boolean))].join(' | ');
+    const region=read(['#selectedstorename'])||[...new Set(['.lead-attribute.sales-region','.lead-attribute.store','input[name="SalesRegion"]','input[name="Territory"]'].map(s=>read([s])).filter(Boolean))].join(' | ');
     const nameText=cleanLeadName(first&&last?first+' '+last:name);
-    return {id,name:nameText,nameParts:homeownerParts(nameText,first,last),consultant,consultantSource:summaryConsultant?'lead summary':'selected calendar appointment',lastName:cleanLeadName(last)||nameText.split(/\s+/).at(-1)||'',street,cityLine,zip,rawRegion:region,region:effectiveRegion(region),
+    return {id,name:nameText,nameParts:homeownerParts(nameText,first,last),consultant,consultantSource:summaryConsultant?'lead summary':'selected calendar appointment',lastName:cleanLeadName(last)||nameText.split(/\s+/).at(-1)||'',street,cityLine,zip,rawRegion:region,region:effectiveRegion(region),territory:leadTerritory(id,effectiveRegion(region)),
       phones:['.homephonelabel','.cellphonelabel','.workphonelabel'].map(s=>phone(read([s]))).filter(Boolean),
       type:dwelling||read(['input[name="PropertyType"]','.lead-attribute.property-type'])||assessmentPropertyType(notes),condoHint:condoSignal(notes),...physicalAddress(street,cityLine,notes)};
   }
@@ -659,7 +759,7 @@
     #${ID} .spa-section-flag{flex:none;font-size:10px;padding:2px 5px;border:1px solid currentColor;border-radius:5px;margin-left:auto}
     #${ID}[data-theme] .spa-section[data-attention=red] .spa-section-flag{color:var(--spa-danger)}
     #${ID}[data-theme] .spa-section[data-attention=amber] .spa-section-flag{color:var(--spa-warning)}
-    #${ID} .spa-section-flag:before,#${ID} #spa-history-bubble:before,#${ID} .spa-stop:before{content:'';display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:currentColor;vertical-align:middle;animation:spa-notification-dot 2s ease-in-out infinite;pointer-events:none}
+    #${ID} .spa-section-flag:before,#${ID} #spa-history-bubble:before,#${ID} .spa-stop:before{content:'';display:inline-block;width:7px;height:7px;margin-right:5px;border-radius:50%;background:currentColor;vertical-align:middle;pointer-events:none}
     @keyframes spa-notification-dot{0%,100%{opacity:1}50%{opacity:.25}}
     #${ID}[data-bubble=true]{width:56px!important;height:56px!important;min-width:56px;min-height:56px;overflow:visible;resize:none;border-radius:50%;border:0;background:transparent;box-shadow:none}
     #${ID}[data-bubble=true] header,#${ID}[data-bubble=true] main,#${ID}[data-bubble=true] footer{display:none}
@@ -755,6 +855,9 @@
     #${ID}[data-short=true] .spa-settings-body{max-height:32px}
     #${ID}[data-short=true] footer{padding:3px 6px}
     #${ID} #spa-sound-bar{padding-right:18px}
+    /* Keep the persistent mute control inside short windows, including large text. */
+    #${ID}:not([data-mini=true]) header{flex-shrink:1}
+    #${ID}:not([data-mini=true]) footer{flex-shrink:1;overflow-y:auto}
     #${ID} #spa-compact .spa-source-link{display:inline;min-height:0;padding:0;border:0;border-radius:0;background:transparent;color:inherit;font:inherit;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px;white-space:normal;overflow-wrap:anywhere}
     /* Smaller compact rectangle; preserve artwork, scrolling and large-text preference. */
     #${ID}[data-mini=true]:not([data-bubble=true]) header{grid-template-columns:1fr repeat(3,24px);padding:5px;gap:3px}
@@ -768,31 +871,61 @@
     #${ID}[data-mini=true] #spa-sound-bar{padding:2px 18px 2px 6px;gap:4px}
     #${ID} #spa-compact .spa-source-link:hover{color:var(--spa-accent);background:transparent}
     #${ID} #spa-compact .spa-source-link:focus-visible{outline:2px solid var(--spa-accent);outline-offset:2px}
-    #${ID} #spa-notification-badge{position:absolute;left:5px;top:5px;width:26px;height:24px;min-height:24px;padding:0;border-radius:20px;background:var(--spa-button);color:var(--spa-text);border:1px solid var(--spa-border);font-size:11px;z-index:2}
-    #${ID} #spa-notification-badge[data-attention=true]:after{content:'';position:absolute;width:7px;height:7px;top:-2px;right:-2px;border-radius:50%;background:#ff647c;animation:spa-notification-dot 2s ease-in-out infinite}
-    #${ID} #spa-version{padding-left:30px;min-height:24px}
-    #${ID}[data-motion=steady] #spa-notification-badge:after{animation:none}
-    @media(prefers-reduced-motion:reduce){#${ID} #spa-notification-badge:after{animation:none}}
-    #${ID}-notifications{position:fixed;z-index:999994;box-sizing:border-box;width:310px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);display:flex;flex-direction:column;overflow:hidden;background:var(--spa-surface);color:var(--spa-text);border:1px solid var(--spa-border);border-radius:12px;box-shadow:0 8px 24px #0005;font:12px/1.4 'Segoe UI',sans-serif}
-    #${ID}-notifications[hidden]{display:none}
-    #${ID}-notifications *{box-sizing:border-box}
-    #${ID}-notifications .spa-inbox-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px;background:var(--spa-header);flex-shrink:0}
-    #${ID}-notifications .spa-inbox-head strong{flex:1}
-    #${ID}-notifications button{background:var(--spa-button);color:var(--spa-text);border:1px solid var(--spa-border);border-radius:6px;padding:4px 7px;cursor:pointer;font:inherit}
-    #${ID}-notifications button:focus-visible{outline:2px solid var(--spa-accent);outline-offset:1px}
-    #${ID}-notifications .spa-inbox-list{overflow-y:auto;min-height:0;overscroll-behavior:contain;padding:6px}
-    #${ID}-notifications article{padding:8px;border-bottom:1px solid var(--spa-border);overflow-wrap:anywhere}
-    #${ID}-notifications article>button[data-dismiss]{float:right;margin-left:4px}
-    #${ID}-notifications article small{display:block;white-space:pre-line;color:var(--spa-muted)}
-    #${ID}-notifications p{margin:6px 0}
-    #${ID}-notifications .spa-inbox-actions{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
+    #${ID} #spa-version{min-height:20px}
+    #${ID} #spa-history-priority{flex:none;width:100%;border:0;border-left:4px solid #ff637d;border-radius:0;padding:10px;text-align:left;background:#451924;color:#fff;font:700 12px/1.4 Arial,sans-serif;cursor:pointer;white-space:normal}
+    #${ID} #spa-history-priority{max-height:40%;overflow-y:auto;padding:4px 8px;background:var(--spa-surface,#21222c)}
+    #${ID} .spa-alert-strip{margin:0}#${ID} .spa-alert-strip>summary{padding:5px 0;font-size:11px;color:var(--spa-text);line-height:1.4}
+    #${ID} .spa-alert-list{max-height:145px;overflow-y:auto}
+    #${ID} .spa-history-ping{display:flex;align-items:center;gap:3px;margin:2px 0}
+    #${ID} .spa-history-ping button:first-child{flex:1;text-align:left;min-width:0;overflow-wrap:anywhere;font-size:11px}
+    #${ID} .spa-ping-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#ff4968;margin-right:6px;animation:spa-warning 1.5s ease-in-out infinite}
+    @media(prefers-reduced-motion:reduce){#${ID} .spa-ping-dot{animation:none}}
+    #${ID}[data-motion=steady] .spa-ping-dot{animation:none}
+    #${ID} #spa-history-priority[hidden],#${ID}[data-bubble=true] #spa-history-priority{display:none!important}
+    #${ID} #spa-history-priority{cursor:default;overflow:visible;max-height:none}
+    #${ID} .spa-alert-strip{display:flex;flex-wrap:wrap;gap:4px 12px;padding:4px 0;color:var(--spa-text);font-size:12px;line-height:1.5}
+    #${ID} .spa-alert-strip strong{white-space:normal}
+    #${ID} details[data-exact-duplicate=true]>.spa-section-flag,#${ID} details[data-exact-duplicate=true]>summary .spa-section-flag{animation:spa-notification-dot 2s ease-in-out infinite}
+    #${ID}[data-motion=steady] details[data-exact-duplicate=true]>summary .spa-section-flag{animation:none}
+    @media(prefers-reduced-motion:reduce){#${ID} details[data-exact-duplicate=true]>summary .spa-section-flag{animation:none}}
+    /* Keep themed artwork; history counts remain plainly visible above the header. */
+    #${ID} #spa-history-bubble,#${ID} #spa-check-badge,#${ID} #spa-unit-badge{display:none!important}
+    #${ID} #spa-territory-warning{margin-top:4px;padding-top:0;border-top:0}
+    #${ID} header{padding:10px}
+    #${ID} .spa-section>summary{padding:8px;line-height:1.4}
+    #${ID} .spa-section-body p{margin:6px 0}
     #${ID} .spa-move-controls{display:inline-flex;flex:0 0 auto;gap:2px;margin-right:4px;vertical-align:middle}
     #${ID} .spa-move-controls button{min-height:22px;width:22px;padding:3px;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;color:var(--spa-accent)}
     #${ID} [data-section-drag]{cursor:grab}
     #${ID} section[data-dragging=true]{opacity:.65}
     #${ID} section[data-drop=before]{border-top:3px solid var(--spa-accent)}
     #${ID} section[data-drop=after]{border-bottom:3px solid var(--spa-accent)}
-    #${ID} .spa-section>summary{flex-wrap:wrap}
+    #${ID} .spa-section>summary{flex-wrap:nowrap;gap:5px}
+    #${ID} .spa-section-title{flex:1 1 auto;min-width:0;text-align:left}
+    #${ID} .spa-section>summary:after{flex:0 0 auto}
+    /* Full-width status rows leave more room for results without changing fonts. */
+    #${ID}:not([data-mini=true]):not([data-bubble=true]) header{display:grid;grid-template-columns:1fr repeat(3,30px);gap:3px 6px;padding:8px}
+    #${ID}:not([data-mini=true]) header .spa-heading{display:contents}
+    #${ID}:not([data-mini=true]) #spa-version{grid-column:1;grid-row:1;align-self:center}
+    #${ID}:not([data-mini=true]) header>[data-action=mini]{grid-column:2;grid-row:1}
+    #${ID}:not([data-mini=true]) header>[aria-label="Open settings"]{grid-column:3;grid-row:1}
+    #${ID}:not([data-mini=true]) header>[aria-label="Bubble mode"]{grid-column:4;grid-row:1}
+    #${ID}:not([data-mini=true]) #spa-title{grid-column:1 / -1;grid-row:2}
+    #${ID}:not([data-mini=true]) #spa-subtitle{grid-column:1 / -1;grid-row:3}
+    #${ID}:not([data-mini=true]) #spa-territory-warning{grid-column:1 / -1;grid-row:4}
+    #${ID}:not([data-mini=true]) #spa-stop{grid-column:1 / -1;grid-row:5}
+    #${ID}:not([data-mini=true])[data-theme] header:after{grid-column:1 / -1;grid-row:6;height:22px;min-height:22px;background-size:auto 22px}
+    #${ID} #spa-notice:empty{display:none}
+    #${ID} .spa-matched-sources{margin-top:3px;line-height:1.6;overflow-wrap:anywhere}
+    #${ID} .spa-matched-sources a{display:inline;min-height:0;padding:0;border:0;background:transparent;color:var(--spa-accent);text-decoration:underline;text-underline-offset:3px;font:inherit}
+    #${ID} #spa-extracted details{margin-top:5px}
+    #${ID} .spa-section-recheck{width:24px;min-height:24px;padding:1px 3px;border-radius:6px;flex:0 0 auto;line-height:20px}
+    #${ID} #spa-history-priority .spa-alert-strip{width:100%;border:0;background:transparent;color:var(--spa-text);padding:4px 0;text-align:left;justify-content:flex-start;gap:3px 6px;cursor:pointer;animation:none}
+    #${ID} .spa-property-result{line-height:1.6;overflow-wrap:anywhere}
+    #${ID} .spa-property-result .spa-matched-sources{display:inline;margin:0;font-size:inherit}
+    #${ID}:not([data-mini=true]) #spa-retry-checks{grid-column:4;grid-row:2;justify-self:end}
+    #${ID}:not([data-mini=true]) #spa-title{grid-column:1 / 4}
+    #${ID}[data-mini=true] #spa-retry-checks{display:none}
     @container (max-width:360px){
       #${ID} main,#${ID} .spa-section-body{padding:7px}
       #${ID} .row{flex-direction:column}
@@ -817,8 +950,25 @@
   function viewportBounds(width,height){
     return {width:Math.max(1,width-12),height:Math.max(1,height-12)};
   }
-  function clamp(){const bounds=viewportBounds(innerWidth,innerHeight);panel.style.maxWidth=bounds.width+'px';panel.style.maxHeight=bounds.height+'px';for(const k of ['width','height']){const value=parseFloat(panel.style[k]);if(Number.isFinite(value)&&value>bounds[k])panel.style[k]=bounds[k]+'px';}const r=panel.getBoundingClientRect();panel.dataset.short=String(r.height<350);panel.style.left=Math.max(6,Math.min(r.left,innerWidth-r.width-6))+'px';panel.style.top=Math.max(6,Math.min(r.top,innerHeight-r.height-6))+'px';panel.style.right='auto';}
-  function save(){if(windowSync)return;const r=panel.getBoundingClientRect();const minimized=panel.dataset.mini==='true';try{localStorage.setItem(KEY,JSON.stringify({left:r.left,top:r.top,width:minimized?Number(panel.dataset.w):r.width,height:minimized?Number(panel.dataset.h):r.height,compactWidth:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.width:Number(panel.dataset.cw)||210,compactHeight:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.height:Number(panel.dataset.ch)||170,minimized,bubble:panel.dataset.bubble==='true'}));}catch{}}
+  function clamp(){
+    // Hidden browser surfaces can briefly report a 1px viewport. Never turn that
+    // transient value into a saved window size.
+    if(!panel||innerWidth<160||innerHeight<120)return;
+    const bounds=viewportBounds(innerWidth,innerHeight),mini=panel.dataset.mini==='true';
+    panel.style.maxWidth=bounds.width+'px';panel.style.maxHeight=bounds.height+'px';
+    for(const k of ['width','height']){
+      const value=parseFloat(panel.style[k]);
+      const minimum=Math.min(bounds[k],k==='width'?(mini?170:220):(mini?120:240));
+      if(panel.dataset.bubble!=='true'&&Number.isFinite(value)&&value<minimum){
+        const stored=Number(panel.dataset[k==='width'?(mini?'cw':'w'):(mini?'ch':'h')]);
+        const fallback=k==='width'?(mini?210:320):(mini?170:480);
+        panel.style[k]=Math.min(bounds[k],stored>=minimum?stored:fallback)+'px';
+      }else if(Number.isFinite(value)&&value>bounds[k])panel.style[k]=bounds[k]+'px';
+    }
+    const r=panel.getBoundingClientRect();panel.dataset.short=String(r.height<350);
+    panel.style.left=Math.max(6,Math.min(r.left,innerWidth-r.width-6))+'px';panel.style.top=Math.max(6,Math.min(r.top,innerHeight-r.height-6))+'px';panel.style.right='auto';
+  }
+  function save(){if(windowSync||(typeof document!=='undefined'&&document.hidden)||innerWidth<160||innerHeight<120)return;const r=panel.getBoundingClientRect();if(r.width<56||r.height<56)return;const minimized=panel.dataset.mini==='true';try{localStorage.setItem(KEY,JSON.stringify({left:r.left,top:r.top,width:minimized?Number(panel.dataset.w):r.width,height:minimized?Number(panel.dataset.h):r.height,compactWidth:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.width:Number(panel.dataset.cw)||210,compactHeight:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.height:Number(panel.dataset.ch)||170,minimized,bubble:panel.dataset.bubble==='true'}));}catch{}}
   function restore(){try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(!s)return;for(const k of ['left','top','width','height'])if(Number.isFinite(s[k]))panel.style[k]=s[k]+'px';panel.dataset.w=String(s.width||320);panel.dataset.h=String(s.height||480);const oldDefault=s.compactWidth===224&&s.compactHeight===220;panel.dataset.cw=String(oldDefault?210:s.compactWidth||210);panel.dataset.ch=String(oldDefault?170:s.compactHeight||170);panel.dataset.bubble=String(s.bubble===true);panel.dataset.mini=String(s.minimized===true||s.bubble===true);if(s.minimized===true&&!s.bubble){panel.style.width=panel.dataset.cw+'px';panel.style.height=panel.dataset.ch+'px';}panel.style.right='auto';miniLabel();clamp();}catch{}}
   function setPanelMode(mode){
     const r=panel.getBoundingClientRect();if(panel.dataset.mini!=='true'){panel.dataset.w=String(r.width);panel.dataset.h=String(r.height);}else if(panel.dataset.bubble!=='true'){panel.dataset.cw=String(r.width);panel.dataset.ch=String(r.height);}
@@ -827,7 +977,7 @@
     miniLabel();clamp();save();updateQuickBubble();
   }
   function quickBubbleState(current,history,distance,mobile){
-    const count=history.rows.length,canada=current&&canadianLead(current),km=distance?.km;
+    const count=history.rows.length,canada=current&&distanceEligible(current),km=distance?.km;
     const label=mobile?'MH':canada&&Number.isFinite(km)?String(Math.round(km)):count?'H'+count:canada&&!distance?.error?'…':'?';
     return {label,count,tone:mobile||count?'alert':'review',unit:!mobile&&canada&&Number.isFinite(km)?'km est.':mobile?'review':count?'history':'review',target:mobile?'spa-extracted':count?'spa-history':canada?'spa-distance':'spa-extracted'};
   }
@@ -847,6 +997,15 @@
     return check?.warning||(/Checking/.test(check?.label||'')?'Checking property websites…':'Property websites: not verified');
   }
   function compactSourceLinks(records,check,now=Date.now()){
+    const fresh=records.filter(r=>Number.isFinite(r.readAt)&&now>=r.readAt&&now-r.readAt<LISTING_TTL&&listingSource(r.url)===r.source);
+    const types=[...new Set(fresh.map(r=>propertyLabel(r.type)))];
+    if(types.length===1&&!check?.warning){
+      const links=[...new Map(fresh.map(r=>[r.source,r])).values()].map(r=>{
+        const url=new URL(r.url);if(url.username||url.password)return esc(r.source);
+        return '<a class="spa-source-link" href="'+esc(url.href)+'" target="_blank" rel="noopener noreferrer" title="'+esc(r.source+' — '+types[0])+'">'+esc(r.source)+'</a>';
+      });
+      return esc(types[0])+'<br>Verified by '+links.join(' · ');
+    }
     return compactPropertySources(records,check,now).split('\n').map(line=>{
       const record=records.find(r=>r.source+' — '+propertyLabel(r.type)===line&&Number.isFinite(r.readAt)&&now>=r.readAt&&now-r.readAt<LISTING_TTL&&listingSource(r.url)===r.source);
       if(!record)return esc(line);
@@ -856,15 +1015,15 @@
   }
   function compactSummary(current,distance,property,mobile,historyCount,flagCount,preferences={}){
     if(!current)return {title:'Waiting for lead',detail:'No lead loaded',alert:''};
-    const canada=canadianLead(current)&&preferences.distance!==false;
-    const title=canada?(Number.isFinite(distance?.km)?Math.round(distance.km)+' km · estimate':distance?.error?'Distance unavailable':'Checking distance…'):(current.name||'Homeowner');
-    const detail=[current.region||'',mobile?'Mobile/manufactured':preferences.property===false?'':property||'Property not verified',preferences.history!==false&&historyCount?historyCount+' history results':''].filter(Boolean).join(' · ');
+    const canada=distanceEligible(current)&&preferences.distance!==false;
+    const title=canada?(Number.isFinite(distance?.km)?Math.round(distance.km)+' km · estimate':distance?.error?'Distance unavailable':'Checking distance…'):(current.region||'Region unavailable');
+    const detail=[canada?current.region||'':'',mobile?'Mobile/manufactured':preferences.property===false?'':property||'Property not verified',preferences.history!==false&&historyCount?historyCount+' history results':''].filter(Boolean).join(' · ');
     const alert=mobile?'Mobile home · review':flagCount?flagCount+' sections to review':historyCount?historyCount+' history results · review':'';
     return {title,detail,alert};
   }
   function updateQuickBubble(){
     const button=panel?.querySelector('#spa-quick-bubble');if(!button)return;
-    if(!lead)updateNotifications([]);
+    if(!lead){updateNotifications([]);const urgent=panel.querySelector('#spa-history-priority');if(urgent)urgent.hidden=true;panel.dataset.historyAlert='false';}
     const history=lead?readAppointmentHistory():{rows:[]};
     const mobile=!!lead&&(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));
     const unitReview=!!lead&&unitWarning(panel.querySelector('#spa-address')?.value||lead.address,lead.type,listingType,matchedListings.map(r=>r.type).join(' / '),lead.condoHint).show&&!unitAcknowledgments.has(unitReviewKey());
@@ -875,7 +1034,7 @@
       const flags=panel.querySelectorAll('.spa-section-flag:not([hidden])').length;
       const prefs=displayPreferences(savedValue('sixx-property-display-v1',{}));
       const sources=lead&&prefs.property?compactPropertySources(matchedListings,lead.propertyCheck):'';
-      const info=compactSummary(lead,lead?distances.get(distanceKey()):null,'',mobile,history.rows.length,lead?flags:0,{...prefs,property:false});
+      const info=compactSummary(lead,lead?distances.get(distanceKey()):null,'',mobile,history.rows.length,lead?flags:0,{...prefs,property:false,history:false});
       const firstIssue=notificationItems[0]?.title;
       if(!mobile&&flags&&firstIssue)info.alert=firstIssue+(flags>1?' · +'+(flags-1)+' sections':'');
       compact.innerHTML='<strong>'+esc(info.title)+'</strong><small>'+esc(info.detail)+'</small>'+(sources?'<small class="spa-compact-sources">'+compactSourceLinks(matchedListings,lead.propertyCheck)+'</small>':'')+(info.alert?'<small class="spa-compact-alert">'+esc(info.alert)+'</small>':'');
@@ -893,57 +1052,8 @@
   }
   // Made by Montana. Review is session-only, never eligibility clearance or a company-record edit.
   // Session-only inbox review never changes company records or erases underlying warnings.
-  const dismissedNotifications=new Set();
-  let notificationItems=[],notificationLead='',notificationTray=null,notificationRetryAt=0;
-  function notificationKey(id,item){return JSON.stringify([id,item.kind,item.title,item.target,item.evidence]);}
-  function positionNotifications(){
-    if(!notificationTray||notificationTray.hidden||!panel)return;
-    const r=panel.getBoundingClientRect(),height=Math.min(420,innerHeight-12);
-    notificationTray.style.maxHeight=Math.max(80,height)+'px';
-    notificationTray.style.left=Math.max(6,Math.min(r.left,innerWidth-322))+'px';
-    notificationTray.style.top=Math.max(6,Math.min(r.top+34,innerHeight-height-6))+'px';
-    for(const key of ['surface','text','border','header','button','accent','muted'])notificationTray.style.setProperty('--spa-'+key,panel.style.getPropertyValue('--spa-'+key));
-  }
-  function updateNotifications(items){
-    const id=lead?.id||'';
-    if(id!==notificationLead){dismissedNotifications.clear();notificationLead=id;if(notificationTray)notificationTray.hidden=true;}
-    notificationItems=items;
-    const visible=items.filter(item=>!dismissedNotifications.has(notificationKey(id,item)));
-    const badge=panel?.querySelector('#spa-notification-badge');
-    if(badge){badge.textContent=visible.length?String(Math.min(visible.length,99)):'✓';badge.dataset.attention=String(visible.length>0);badge.setAttribute('aria-label','Notifications: '+visible.length+' unreviewed flags');badge.setAttribute('aria-expanded',String(!!notificationTray&&!notificationTray.hidden));badge.title='Notifications · '+visible.length+' unreviewed';}
-    if(!notificationTray)return;
-    positionNotifications();
-    for(const button of notificationTray.querySelectorAll('[data-notification-recheck]'))button.disabled=Date.now()<notificationRetryAt;
-    const sound=notificationTray.querySelector('[data-inbox-sound]');if(sound){sound.textContent=historySoundEnabled()?'Mute':'Unmute';sound.setAttribute('aria-pressed',String(historySoundEnabled()));}
-    const fingerprint=JSON.stringify([id,items,[...dismissedNotifications]]);
-    if(notificationTray.dataset.content===fingerprint)return;
-    notificationTray.dataset.content=fingerprint;
-    const list=notificationTray.querySelector('.spa-inbox-list'),scroll=list.scrollTop;
-    list.innerHTML=visible.length?items.map((item,index)=>dismissedNotifications.has(notificationKey(id,item))?'':'<article><button type="button" data-dismiss="'+index+'" aria-label="Dismiss '+esc(item.title)+' for this visit" title="Reviewed, not fixed">×</button><strong>'+esc(item.title)+'</strong><p>'+esc(item.text)+'</p><small>'+String(item.evidence||'').split('\n').map(esc).join('<br>')+'</small><div class="spa-inbox-actions"><button type="button" data-notification-open="'+index+'">Details</button><button type="button" data-notification-recheck="'+index+'">Recheck</button></div></article>').join(''):'<p>No unreviewed notifications. Dismissed flags may still need action; this is not confirmation clearance.</p>';
-    list.scrollTop=scroll;
-    for(const button of notificationTray.querySelectorAll('[data-notification-recheck]'))button.disabled=Date.now()<notificationRetryAt;
-    notificationTray.querySelector('[data-show-dismissed]').hidden=!dismissedNotifications.size;
-  }
-  function setupNotifications(header){
-    const badge=document.createElement('button');badge.id='spa-notification-badge';badge.type='button';badge.setAttribute('aria-label','Notifications: 0 unreviewed flags');badge.setAttribute('aria-expanded','false');badge.textContent='✓';header.append(badge);
-    document.getElementById(ID+'-notifications')?.remove();
-    notificationTray=document.createElement('aside');notificationTray.id=ID+'-notifications';notificationTray.hidden=true;notificationTray.setAttribute('aria-label','Lead notifications');
-    notificationTray.innerHTML='<div class="spa-inbox-head"><strong>Notifications</strong><button type="button" data-inbox-sound aria-label="Toggle alert sound">Unmute</button><button type="button" data-show-dismissed hidden>Show dismissed</button><button type="button" data-close-inbox aria-label="Close notifications">×</button></div><div class="spa-inbox-list" tabindex="0"></div>';
-    document.body.append(notificationTray);
-    const close=()=>{notificationTray.hidden=true;badge.setAttribute('aria-expanded','false');badge.focus();};
-    badge.onclick=()=>{notificationTray.hidden=!notificationTray.hidden;updateNotifications(notificationItems);positionNotifications();if(!notificationTray.hidden)notificationTray.querySelector('[data-close-inbox]').focus();};
-    notificationTray.addEventListener('keydown',e=>{if(e.key==='Escape')close();});
-    notificationTray.onclick=e=>{
-      if(e.target.closest('[data-close-inbox]')){close();return;}
-      if(e.target.closest('[data-inbox-sound]')){panel.querySelector('#spa-sound-switch').click();updateNotifications(notificationItems);return;}
-      if(e.target.closest('[data-show-dismissed]')){dismissedNotifications.clear();updateNotifications(notificationItems);return;}
-      const dismiss=e.target.closest('[data-dismiss]'),open=e.target.closest('[data-notification-open]'),recheck=e.target.closest('[data-notification-recheck]');
-      if(dismiss){const item=notificationItems[Number(dismiss.dataset.dismiss)];if(item){dismissedNotifications.add(notificationKey(lead.id,item));updateNotifications(notificationItems);notificationTray.querySelector('[data-close-inbox]').focus();}return;}
-      if(open){const item=notificationItems[Number(open.dataset.notificationOpen)];if(!item)return;close();setPanelMode('full');const target=panel.querySelector('#'+item.target),section=target?.closest('details');if(section)section.open=true;target?.scrollIntoView({block:'nearest'});return;}
-      if(recheck&&Date.now()>=notificationRetryAt){notificationRetryAt=Date.now()+30000;refreshHistory();retryFailedChecks();refreshWorkflow();}
-    };
-    window.addEventListener('resize',positionNotifications);
-  }
+  let notificationItems=[];
+  function updateNotifications(items){notificationItems=items;}
   function workflowItems(history,mobileEvidence,route,isCanada,property){
     const items=[];
     const add=(kind,title,text,target,evidence)=>items.push({kind,title,text,target,evidence});
@@ -956,11 +1066,12 @@
     if(history.demoNoSales.length===1)add('review','Demo No Sale: check prior quote','Verify the project and actual quote date before confirming.','spa-history',history.demoNoSales.map(r=>r.history+' · '+r.dateText).join('\n'));
     if(isCanada){
       if(!Number.isFinite(route?.km))add('unknown','Distance not verified','Wait for the lookup or use Verify in Maps. Missing results do not mean the lead is within territory.','spa-distance',route?.error?'Distance service returned no usable result.':'Distance lookup has no result yet.');
+      else if(route.precision==='address-review')add('warning','Map postal code differs','House and street match, but the map postal code differs. Verify the physical address before applying the cutoff.','spa-distance',route.km.toFixed(1)+' km · Map postal '+route.returnedPostal);
       else if(['postal','city','street'].includes(route.precision))add('unknown','Approximate distance: verify the house','This is an area estimate, not the house route. Verify before deciding the 150 km Central GTA cutoff.','spa-distance',route.km.toFixed(1)+' km · '+route.precision+' estimate');
       else if(route.km>147)add('review','Distance near / above Central cutoff','Verify the actual route and territory. The 150 km hard cutoff is Central GTA only; estimates may include tolls.','spa-distance',route.km.toFixed(1)+' km · '+(route.estimated?'estimated drive':'entered or Maps distance'));
     }
     if(property?.warning)add('review','Property details disagree','Open the source details and resolve the conflicting property descriptions.','spa-extracted',property.warning);
-    else if(!property||/unavailable|checking|unverified/i.test(property.label||''))add('unknown','Property type not verified','A blocked or missing website result is not a property-type finding. Use the selected website check if needed.','spa-extracted',property?.label||'No matched listing result yet.');
+    else if(!property||/unavailable|checking|unverified/i.test(property.label||''))add('unknown','Property type not verified','A blocked or missing website result is not a property-type finding. Automatic checks try the available property sources.','spa-extracted',property?.label||'No matched listing result yet.');
     if(!history.loadedCount)add('unknown','History unavailable','Review the original history. No readable rows is not confirmation clearance.','spa-history','No readable appointment-history rows.');
     return items;
   }
@@ -974,22 +1085,24 @@
     if(manufacturedType(lead.type))evidence.push('Enabled+ property field: '+lead.type);
     if(manufacturedType(listingType))evidence.push('Manually compared type: '+listingType);
     for(const r of matchedListings)if(manufacturedType(r.type+' '+r.style))evidence.push(r.source+': '+r.type+(r.style?' / '+r.style:''));
-    const items=workflowItems(history,evidence,distances.get(distanceKey()),canadianLead(lead),lead.propertyCheck);
+    const items=workflowItems(history,evidence,distances.get(distanceKey()),distanceEligible(lead),lead.propertyCheck);
     const mapCheck=addressChecks.get(clean(panel.querySelector('#spa-address')?.value));
-    if(mapCheck&&mapCheck.status!=='matched')items.push({kind:mapCheck.status==='not-found'?'review':'unknown',title:mapCheck.status==='not-found'?'Address needs review':'Maps address not verified',text:mapCheck.label+'. This does not establish that the address is invalid.',target:'spa-extracted',evidence:mapCheck.label});
+    if(mapCheck&&mapCheck.status!=='matched'&&(mapCheck.status==='not-found'||!matchedListings.length))items.push({kind:mapCheck.status==='not-found'?'review':'unknown',title:mapCheck.status==='not-found'?'Address needs review':'Maps address not verified',text:mapCheck.label+'. This does not establish that the address is invalid.',target:'spa-extracted',evidence:mapCheck.label});
     const dupes=panel.querySelector('#spa-dupes');
     if(dupes?.querySelector('a'))items.push({kind:'review',title:'Possible duplicate leads',text:'Compare the returned records before proceeding.',target:'spa-dupes',evidence:dupes.textContent});
     const unit=panel.querySelector('#spa-unit-warning');
     if(unit&&!unit.hidden)items.push({kind:'review',title:'Check whether a unit applies',text:'Condos and townhouses do not always require a unit number.',target:'spa-extracted',evidence:unit.textContent});
+    const preservation=preservationCheck(lead);
+    if(preservation){const result=preservationResults.get(JSON.stringify([lead.id,lead.address]));items.push({kind:/SF PIM · A\s*-|Individual landmark|Historic district|address differs/i.test(result||'')?'warning':'review',title:preservation.title,text:result||'Official property check pending. No clearance inferred.',target:'spa-preservation',evidence:preservation.message});}
     updateNotifications(items);
     updateSectionFlags(items);
   }
   function updateSectionFlags(items){
-    const targets={distance:'spa-distance',history:'spa-history',property:'spa-extracted'};
+    const targets={distance:'spa-distance',history:'spa-history',property:'spa-extracted',preservation:'spa-preservation'};
     for(const section of panel.querySelectorAll('details.spa-section')){
       const key=section.dataset.section,related=items.filter(i=>i.target===targets[key]);
       let count=related.length,tone=related.some(i=>i.kind==='warning')?'red':'amber';
-      if(key==='duplicates'){const box=panel.querySelector('#spa-dupes');count=box?.querySelectorAll('a[href*="Lead?L="]').length||0;if(!count&&/unavailable/i.test(box?.textContent||''))count=1;}
+      if(key==='duplicates'){const box=panel.querySelector('#spa-dupes');count=Number(box?.dataset.strongCount||0);tone='red';section.dataset.exactDuplicate=String(count>0);}
       const summary=section.querySelector(':scope > summary');if(!summary)continue;
       section.dataset.attention=count?tone:'';
       let tag=summary.querySelector('.spa-section-flag');
@@ -1002,7 +1115,7 @@
     const route=distances.get(distanceKey());
     for(const [id,text] of [['spa-distance',route?.error?'Distance check unavailable':freshnessLabel(route?.readAt)],['spa-extracted',['Zillow','Redfin','Realtor.com'].map(source=>{const r=matchedListings.find(r=>r.source===source);return source+': '+freshnessLabel(r?.readAt);}).join(' · ')]]){
       const box=panel.querySelector('#'+id);if(!box)continue;
-      let label=box.querySelector('.spa-freshness');if(!label){label=document.createElement('small');label.className='spa-freshness';box.append(label);}if(label.textContent!==text)label.textContent=text;
+      box.title=text;box.querySelector('.spa-freshness')?.remove();
     }
   }
   function snapBubbleToEdge(){
@@ -1011,14 +1124,14 @@
   }
   function safeIssueReport(){
     // Deliberate allowlist: never copy lead text, IDs, URLs, names, addresses, or raw errors.
-    return ['Property Assistant v0.7.33','Mode: '+(panel.dataset.bubble==='true'?'bubble':panel.dataset.mini==='true'?'compact':'full'),'Theme: '+(Object.hasOwn(THEMES,panel.dataset.theme)?panel.dataset.theme:'unknown'),'Panel size: '+Math.round(panel.getBoundingClientRect().width)+' x '+Math.round(panel.getBoundingClientRect().height),'Lead loaded: '+!!lead,'Distance result present: '+!!(lead&&Number.isFinite(distances.get(distanceKey())?.km)),'Property sources with results: '+['Zillow','Redfin','Realtor.com'].filter(source=>matchedListings.some(r=>r.source===source)).join(', '),'Startup issue count: '+startupIssues.size,'Please describe what happened (do not include customer information).'].join('\n');
+    return ['Property Assistant v0.7.43','Mode: '+(panel.dataset.bubble==='true'?'bubble':panel.dataset.mini==='true'?'compact':'full'),'Theme: '+(Object.hasOwn(THEMES,panel.dataset.theme)?panel.dataset.theme:'unknown'),'Panel size: '+Math.round(panel.getBoundingClientRect().width)+' x '+Math.round(panel.getBoundingClientRect().height),'Lead loaded: '+!!lead,'Distance result present: '+!!(lead&&Number.isFinite(distances.get(distanceKey())?.km)),'Property sources with results: '+['Zillow','Redfin','Realtor.com'].filter(source=>matchedListings.some(r=>r.source===source)).join(', '),'Startup issue count: '+startupIssues.size,'Please describe what happened (do not include customer information).'].join('\n');
   }
   function miniLabel(){const b=panel.querySelector('[data-action=mini]');b.textContent=panel.dataset.mini==='true'?'+':'−';b.title=panel.dataset.mini==='true'?'Restore':'Minimize';b.setAttribute('aria-label',b.title);}
   async function copy(value){try{await navigator.clipboard.writeText(value);notice('Copied.');}catch{notice('Clipboard unavailable. Select the preview text and copy manually.');}}
   function notice(text){panel.querySelector('#spa-notice').textContent=text;}
   function resetLayout(){panel.dataset.bubble='false';panel.dataset.mini='false';panel.dataset.w='320';panel.dataset.h='480';panel.dataset.cw='210';panel.dataset.ch='170';panel.style.width='320px';panel.style.height='480px';panel.style.left=Math.max(6,innerWidth-336)+'px';panel.style.top=Math.min(88,Math.max(6,innerHeight-492))+'px';miniLabel();clamp();save();notice('Layout reset. Your results are unchanged.');}
   function refreshRoute(){
-    if(!panel||!lead||!canadianLead(lead))return;
+    if(!panel||!lead||!distanceEligible(lead))return;
     const box=panel.querySelector('#spa-distance');if(!box)return;
     const address=panel.querySelector('#spa-address').value,saved=savedValue(ROUTES_KEY,[]);
     const r=Array.isArray(saved)?saved.filter(r=>routeRecordValid(r,address,Date.now())).sort((a,b)=>b.readAt-a.readAt)[0]:null;
@@ -1031,14 +1144,43 @@
   const estimateRequests=new Map();
   let lastGeocodeAt=0;
   function transientLookupFailure(message){return /timed out|unreachable|cancelled|(?:HTTP |returned )(?:408|500|502|503|504)\b/i.test(message);}
-  function estimateJson(url){return new Promise((resolve,reject)=>{
+  function boundedRequest(options){return new Promise((resolve,reject)=>{
     if(typeof GM_xmlhttpRequest!=='function'){reject(Error('Network permission unavailable'));return;}
-    GM_xmlhttpRequest({method:'GET',url,anonymous:true,timeout:15000,headers:{Accept:'application/json'},
-      onload:r=>{try{if(r.status<200||r.status>=300)throw Error('Distance service returned '+r.status);resolve(JSON.parse(r.responseText));}catch(e){reject(e);}},
-      onerror:()=>reject(Error('Distance service unreachable')),ontimeout:()=>reject(Error('Distance service timed out')),onabort:()=>reject(Error('Distance request cancelled'))});
+    let settled=false,request,timer;
+    const finish=(error,value)=>{if(settled)return;settled=true;clearTimeout(timer);error?reject(error):resolve(value);};
+    // Tampermonkey's anonymous/fetch mode can ignore its native timeout on Chrome.
+    timer=setTimeout(()=>{finish(Error('Request timed out'));try{request?.abort();}catch{}},options.timeout||15000);
+    try{request=GM_xmlhttpRequest({...options,onload:r=>finish(null,r),onerror:()=>finish(Error('Request unreachable')),ontimeout:()=>finish(Error('Request timed out')),onabort:()=>finish(Error('Request cancelled'))});}
+    catch{finish(Error('Request unavailable'));}
   });}
+  function estimateJson(url){
+    const headers={Accept:'application/json'};
+    if(url.startsWith('https://nominatim.openstreetmap.org/'))headers['User-Agent']='SixxPropertyAssistant/0.7.43 (+https://github.com/TheOfficialsixx/test)';
+    return boundedRequest({method:'GET',url,anonymous:true,timeout:15000,headers}).then(r=>{if(r.status<200||r.status>=300)throw Error('Distance service returned '+r.status);return JSON.parse(r.responseText);});
+  }
+  async function geocodeJson(url){
+    const execute=async()=>{
+      const cache=typeof savedValue==='function'?savedValue('sixx-geocodes-v1',[]):[];
+      const valid=Array.isArray(cache)?cache.filter(r=>r&&typeof r.url==='string'&&Array.isArray(r.data)&&Number.isFinite(r.at)&&Date.now()>=r.at&&Date.now()-r.at<86400000):[];
+      const old=valid.find(r=>r.url===url);if(old)return old.data;
+      const shared=typeof savedValue==='function'?Number(savedValue('sixx-geocode-last-v1',0))||0:0;
+      const wait=Math.max(0,Math.min(1100,Math.max(lastGeocodeAt,shared)+1100-Date.now()));
+      if(wait)await new Promise(resolve=>setTimeout(resolve,wait));
+      lastGeocodeAt=Date.now();if(typeof saveValue==='function')saveValue('sixx-geocode-last-v1',lastGeocodeAt);
+      const data=await estimateJson(url);
+      if(Array.isArray(data)&&typeof saveValue==='function')saveValue('sixx-geocodes-v1',[{url,data,at:Date.now()},...valid.filter(r=>r.url!==url)].slice(0,50));
+      return data;
+    };
+    // Same-origin tabs share this lock, so opening several leads does not burst requests.
+    if(typeof navigator!=='undefined'&&navigator.locks?.request){
+      let entered=false;
+      try{return await navigator.locks.request('sixx-property-geocoding',()=>{entered=true;return execute();});}
+      catch(error){if(entered)throw error;}
+    }
+    return execute();
+  }
   async function automaticDistance(){
-    if(!lead||!canadianLead(lead)||!panel)return;
+    if(!lead||!distanceEligible(lead)||!panel)return;
     const address=clean(panel.querySelector('#spa-address')?.value),key=distanceKey(),leadId=lead.id;
     const box=panel.querySelector('#spa-distance');if(!box)return;
     if(!lead.street||!listingIdentity(address)||lead.uncertain){distances.set(key,{estimated:true,error:true});box.textContent='Distance unavailable: full physical address needs review.';updateHeader();return;}
@@ -1054,18 +1196,14 @@
     if(cachedEstimate&&Date.now()-cachedEstimate.started>=LISTING_TTL)estimateRequests.delete(address);
     if(!estimateRequests.has(address)){
       const job=(async()=>{
-        const wait=Math.max(0,lastGeocodeAt+1100-Date.now());lastGeocodeAt=Date.now()+wait;
-        if(wait)await new Promise(r=>setTimeout(r,wait));
-        const places=await estimateJson('https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ca&limit=5&q='+encodeURIComponent(address+', Canada'));
+        const places=await geocodeJson('https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ca&limit=5&q='+encodeURIComponent(address+', Canada'));
         // A first search hit can be a road or a neighbourhood, not the house.
         // Consider the bounded result set, but never route to a nonmatching hit.
         let match=distanceCandidate(places,address);
         if(!match){
           for(const fallback of distanceFallbackQueries(address)){
             if(!valid())throw Error('Lead changed');
-            const pause=Math.max(0,lastGeocodeAt+1100-Date.now());lastGeocodeAt=Date.now()+pause;
-            if(pause)await new Promise(r=>setTimeout(r,pause));
-            const candidates=await estimateJson('https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ca&limit=5&q='+encodeURIComponent(fallback.query));
+            const candidates=await geocodeJson('https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=ca&limit=5&q='+encodeURIComponent(fallback.query));
             match=areaDistanceCandidate(candidates,fallback);if(match)break;
           }
         }
@@ -1075,7 +1213,7 @@
         const route=await estimateJson('https://router.project-osrm.org/route/v1/driving/-79.6441,43.589;'+lon+','+lat+'?overview=false&steps=false');
         const metres=route?.routes?.[0]?.distance;
         if(route.code!=='Ok'||typeof metres!=='number'||!Number.isFinite(metres)||metres<0)throw Error('Driving route unavailable');
-        return {km:metres/1000,precision:match.precision};
+        return {km:metres/1000,precision:match.precision,returnedPostal:match.returnedPostal||''};
       })();
       estimateRequests.set(address,{promise:job,started:Date.now(),attempts:attempts||1});if(estimateRequests.size>50)estimateRequests.delete(estimateRequests.keys().next().value);
     }
@@ -1083,26 +1221,27 @@
     box.textContent='Calculating driving distance automatically…';
     try{
       const entry=estimateRequests.get(address),result=await entry.promise,km=result.km;if(!valid()||(distances.get(key)&&!distances.get(key).estimated))return;
-      distances.set(key,{km,precision:result.precision,estimated:true,readAt:Date.now()});
+      distances.set(key,{km,precision:result.precision,returnedPostal:result.returnedPostal,estimated:true,readAt:Date.now()});
       const approximate=result.precision!=='address';
       box.dataset.tone=!approximate&&gtaMarket(lead.region)&&km>150?'red':'';
       const area=result.precision==='postal'?'Postal-area':result.precision==='city'?'City-area':'Street';
-      box.textContent=km.toFixed(1)+(approximate?' km · Approximate · '+area+' estimate, NOT house distance.':' km · Driving estimate from Mississauga.');
+      box.textContent=km.toFixed(1)+(result.precision==='address-review'?' km · Address candidate: postal differs ('+result.returnedPostal+'). Verify before using cutoff.':approximate?' km · Approximate · '+area+' estimate, NOT house distance.':' km · Driving estimate from Mississauga.');
       const detail=panel.querySelector('#spa-distance-details');if(detail)detail.textContent=approximate?area+' location only; actual house distance may differ substantially. Do not use this estimate to decide the 150 km cutoff. OpenStreetMap / OSRM; tolls may be included.':'OpenStreetMap / OSRM route. Toll avoidance is not verified.';updateHeader();
     }catch(e){const request=estimateRequests.get(address);if(request){request.failed=true;request.error=e.message;request.retryAt=transientLookupFailure(e.message)&&request.attempts<3?Date.now()+30000*request.attempts:0;}
       if(valid()){distances.set(key,{estimated:true,error:true});box.textContent='Distance unavailable.'+(request?.retryAt?' Retrying automatically.':' Verify in Maps if needed.');const detail=panel.querySelector('#spa-distance-details');if(detail)detail.textContent=e.message;updateHeader();}}
   }
   const housingChecks=new Map();
-  function housingHtml(url){return new Promise((resolve,reject)=>{
-    if(typeof GM_xmlhttpRequest!=='function'){reject(Error('Network permission unavailable'));return;}
-    GM_xmlhttpRequest({method:'GET',url,anonymous:true,timeout:18000,onload:r=>{try{
-      if(r.status!==200){reject(Error('Unavailable (HTTP '+r.status+')'));return;}
-      const doc=new DOMParser().parseFromString(r.responseText,'text/html');
+  function propertyChallenge(title,text=''){
+    return /access (?:to this page has been )?denied|verify (?:you are|that you are) human|human verification|captcha|this is taking longer than usual|temporarily unavailable/i.test(clean(title))||/press\s*(?:&|and)\s*hold[\s\S]{0,120}(?:human|bot)|confirm\s+you\s+are\s+(?:a\s+)?human/i.test(clean(text).slice(0,2000));
+  }
+  function housingHtml(url){return boundedRequest({method:'GET',url,anonymous:true,timeout:18000}).then(r=>{
+      if(r.status!==200)throw Error('Unavailable (HTTP '+r.status+')');
+      let doc;try{doc=new DOMParser().parseFromString(r.responseText,'text/html');}catch{throw Error('Returned page could not be read');}
       const visible=doc.body?.cloneNode(true);visible?.querySelectorAll('script,style,noscript').forEach(n=>n.remove());
       const title=clean(doc.title),body=clean(visible?.textContent).slice(0,2000);
-      if(/captcha|verify you are human|access denied|unusual traffic|pardon our interruption|enable javascript|turn on javascript/i.test(title+' '+body)||/\/sorry\//.test(r.finalUrl||'')){reject(Error('Site blocked automated access; no automatic result available'));return;}
-      resolve({doc,url:r.finalUrl||url});
-    }catch{reject(Error('Returned page could not be read'));}},onerror:()=>reject(Error('Request blocked or unavailable')),ontimeout:()=>reject(Error('Request timed out')),onabort:()=>reject(Error('Request cancelled'))});
+      if(/captcha|verify you are human|access denied|unusual traffic|pardon our interruption|enable javascript|turn on javascript/i.test(title+' '+body)||/\/sorry\//.test(r.finalUrl||''))throw Error('Site blocked automated access; no automatic result available');
+      if(new URL(r.finalUrl||url).hostname==='www.google.com'&&/not redirected within a few seconds/i.test(body+' '+(doc.querySelector('noscript')?.textContent||'')))throw Error('Google requires a browser-rendered search; background browser lookup is needed');
+      return {doc,url:r.finalUrl||url};
   });}
   function housingCandidates(doc,source,address=''){
     const found=[];
@@ -1110,17 +1249,26 @@
       try{let u=new URL(a.getAttribute('href'),'https://www.google.com');if(u.hostname==='www.google.com'&&u.pathname==='/url')u=new URL(u.searchParams.get('q')||u.searchParams.get('url'));
         if(['zillow.com','redfin.com','redfin.ca','realtor.com'].includes(u.hostname))u.hostname='www.'+u.hostname;
         if(u.username||u.password)continue;
-        if(listingSource(u.href)===source){u.hash='';u.search='';if(!found.some(r=>r.url===u.href)){const words=normAddress(address.split(',')[0]).split(' ').filter(Boolean);const haystack=normAddress((a.textContent||'')+' '+decodeURIComponent(u.pathname).replace(/-/g,' '));found.push({url:u.href,score:words.filter(w=>haystack.split(/\s+/).includes(w)).length});}}
+        const words=normAddress(address.split(',')[0]).split(' ').filter(Boolean),text=normAddress(a.textContent||''),tokens=text.split(/\s+/);
+        const redirect=u.protocol==='https:'&&u.hostname==='www.google.com'&&u.pathname==='/goto'&&u.searchParams.has('url')&&words.length>=2&&words.every(w=>tokens.includes(w))&&text.toLowerCase().includes(source.toLowerCase());
+        if(listingSource(u.href)===source||redirect){u.hash='';if(!redirect)u.search='';if(!found.some(r=>r.url===u.href)){const haystack=normAddress((a.textContent||'')+' '+decodeURIComponent(u.pathname).replace(/-/g,' '));found.push({url:u.href,score:words.filter(w=>haystack.split(/\s+/).includes(w)).length});}}
       }catch{}
     }return found.sort((a,b)=>b.score-a.score).slice(0,3).map(r=>r.url);
   }
   function housingCandidate(doc,source,address=''){return housingCandidates(doc,source,address)[0]||'';}
+  function zillowFacts(doc,url,now){
+    const facts=[...doc.querySelectorAll('li')].map(n=>clean(n.textContent));
+    const labelled=facts.filter(s=>/^Home type\s*:/i.test(s)).map(s=>clean(s.replace(/^Home type\s*:/i,'')));
+    const glance=[...doc.querySelectorAll('[aria-label="At a glance facts"] [role="listitem"]')].map(n=>clean(n.textContent));
+    // Read explicit property facts, never similar-home cards or an unscoped page keyword.
+    return parseVisibleListing(doc.querySelector('h1')?.textContent||'',[...labelled,...glance].map(propertyLabel),facts,url,now);
+  }
   function housingFacts(doc,url,address){
     const source=listingSource(url);if(!source)return null;
     const heading=doc.querySelector('h1')?.textContent||'';
     let result;
     if(source==='Redfin')result=parseRedfinFacts(heading,[...doc.querySelectorAll('#house-info .keyDetails-row')].map(n=>n.textContent),[...doc.querySelectorAll('li')].map(n=>clean(n.textContent)),url,Date.now());
-    if(source==='Zillow')result=parseVisibleListing(heading,[...doc.querySelectorAll('[aria-label="At a glance facts"] [role="listitem"]')].map(n=>n.textContent),[],url,Date.now());
+    if(source==='Zillow')result=zillowFacts(doc,url,Date.now());
     if(source==='Realtor.com')result=parseVisibleListing(heading,[...doc.querySelectorAll('main dt,main span,main p')].filter(n=>!n.children.length&&/^Property type\s*:?$/i.test(clean(n.textContent))).map(n=>n.nextElementSibling?.textContent||''),[],url,Date.now());
     if(usableListing(result,address,Date.now()))return result;
     const structured=[];for(const node of doc.querySelectorAll('script[type="application/ld+json"]')){try{structured.push(JSON.parse(node.textContent));}catch{}}
@@ -1137,7 +1285,9 @@
   function showAddressCheck(){
     const box=panel?.querySelector('#spa-address-status');if(!box||!lead)return;
     const result=addressChecks.get(clean(panel.querySelector('#spa-address')?.value));
-    box.textContent=result?.label||'Google Maps address not checked';
+    box.title=result?.label||'Google Maps address not checked';
+    box.textContent=result?.status==='matched'?'Address matched · Google Maps':result?.status==='not-found'?'Maps found no match · Review address':result?.status==='checking'?'Checking address…':'Address not verified';
+    box.hidden=!!matchedListings.length&&(!result||['unavailable','checking'].includes(result.status));
     box.dataset.tone=result?.status==='matched'?'green':'';
   }
   async function automaticAddressCheck(){
@@ -1166,29 +1316,32 @@
   }
   function retryFailedChecks(){
     if(!lead||!panel)return;
+    const preservationKey=JSON.stringify([lead.id,lead.address]);
+    if(/unavailable|needs review before/i.test(preservationResults.get(preservationKey)||'')){preservationResults.delete(preservationKey);automaticPreservation();}
     const address=clean(panel.querySelector('#spa-address')?.value);
     const map=addressChecks.get(address);
     if(map?.status!=='matched'&&map?.status!=='checking'){addressChecks.delete(address);automaticAddressCheck();}
     const route=distances.get(distanceKey()),request=estimateRequests.get(address);
-    if(canadianLead(lead)&&!Number.isFinite(route?.km)&&(!request||request.failed)){estimateRequests.delete(address);automaticDistance();}
+    if(distanceEligible(lead)&&!Number.isFinite(route?.km)&&(!request||request.failed)){estimateRequests.delete(address);automaticDistance();}
     const housing=housingChecks.get(address);
-    if(!housing||!Object.values(housing.statuses).some(s=>s==='Checking'||s==='Queued')){housingChecks.delete(address);automaticHousing(false);}
+    if(!housing||!Object.values(housing.statuses).some(s=>s==='Checking'||s==='Queued')){housingChecks.delete(address);propertyFallbacks.delete(address);saveValue(PROPERTY_JOBS_KEY,propertyJobs().filter(j=>j.identity!==listingIdentity(address)));automaticHousing(false).then(()=>automaticPropertyFallback(address)).catch(()=>{});}
     if(/unavailable/i.test(panel.querySelector('#spa-dupes')?.textContent||''))duplicateCheck().catch(()=>notice('Duplicate lookup unavailable.'));
   }
   async function automaticHousing(allowTabs=true){
     if(!lead||!panel)return;
     const address=clean(panel.querySelector('#spa-address')?.value);
     if(!lead.street||!listingIdentity(address)||lead.uncertain)return;
-    // Start the selected opt-in search immediately, even when background results are cached.
-    // Do not wait for up to six sequential remote requests before opening the user's chosen site.
-    if(allowTabs)openPropertyTabs(false);
+    // Start the sequential browser worker immediately, including after cached
+    // direct-request failures. It chooses a housing source without a click.
+    if(allowTabs)automaticPropertyFallback(address).catch(()=>{});
     const currentLeadId=lead.id,valid=()=>panel?.isConnected&&lead?.id===currentLeadId&&clean(panel.querySelector('#spa-address')?.value)===address;
     const existing=housingChecks.get(address),retryDue=existing?.retryAt&&existing.retryAt<=Date.now();
-    if(existing&&!retryDue&&Date.now()-existing.started<LISTING_TTL)return;
-    const state=retryDue?{...existing,started:Date.now(),attempts:existing.attempts+1,retryAt:0}:{started:Date.now(),attempts:1,retryAt:0,statuses:{Zillow:'Queued',Redfin:'Queued','Realtor.com':'Queued'}};housingChecks.set(address,state);
+    if(existing&&!retryDue&&Date.now()<(existing.refreshAt||existing.started+LISTING_TTL))return;
+    const state=retryDue?{...existing,started:Date.now(),refreshAt:Date.now()+LISTING_TTL,attempts:existing.attempts+1,retryAt:0}:{started:Date.now(),refreshAt:Date.now()+LISTING_TTL,attempts:1,retryAt:0,statuses:{Zillow:'Queued',Redfin:'Queued','Realtor.com':'Queued'}};housingChecks.set(address,state);
     if(housingChecks.size>30)housingChecks.delete(housingChecks.keys().next().value);
     for(const [key,source] of [['zillow','Zillow'],['redfin','Redfin'],['realtor','Realtor.com']]){
-      if(sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).some(s=>s.source===source&&s.result)){state.statuses[source]='Matched';continue;}
+      const cached=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).find(s=>s.source===source&&s.result)?.result;
+      if(cached){state.statuses[source]='Matched';if(Number.isFinite(cached.readAt))state.refreshAt=Math.min(state.refreshAt,cached.readAt+LISTING_TTL);continue;}
       if(retryDue&&!transientLookupFailure(state.statuses[source]))continue;
       if(clean(panel.querySelector('#spa-address')?.value)!==address)return;
       state.statuses[source]='Checking';refreshListing();
@@ -1219,34 +1372,75 @@
       if(clean(panel.querySelector('#spa-address')?.value)===address)refreshListing();
     }
     if(state.attempts<3&&Object.values(state.statuses).some(transientLookupFailure))state.retryAt=Date.now()+30000*state.attempts;
-    if(allowTabs&&valid())openPropertyTabs(false);
+    if(allowTabs&&valid())automaticPropertyFallback(address).catch(()=>{});
+  }
+  const propertyFallbacks=new Set();
+  async function automaticPropertyFallback(address){
+    if(propertyFallbacks.has(address)||savedValue(PROPERTY_TABS_KEY,true)!==true)return;
+    propertyFallbacks.add(address);
+    const id=lead?.id,valid=()=>lead?.id===id&&clean(panel?.querySelector('#spa-address')?.value)===address&&savedValue(PROPERTY_TABS_KEY,true)===true;
+    // Canadian homes are often absent from the US-only sites. Start with Redfin
+    // Canada automatically; still try the remaining sources if it cannot verify.
+    const canadian=/\b[A-Z]\d[A-Z]\s?\d[A-Z]\d\b/i.test(address);
+    const sources=canadian?['redfin','zillow','realtor']:['zillow','redfin','realtor'];
+    const knownRecords=savedValue(LISTINGS_KEY,[]);
+    if(Array.isArray(knownRecords)&&knownRecords.length){
+      const names={zillow:'Zillow',redfin:'Redfin',realtor:'Realtor.com'},now=Date.now();
+      sources.sort((a,b)=>Number(!!knownListingUrl(knownRecords,address,names[b],now))-Number(!!knownListingUrl(knownRecords,address,names[a],now)));
+    }
+    try{for(const source of sources){
+      if(!valid()||sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).some(s=>s.result))return;
+      // A fourth open lead must wait for a background slot, not silently skip all sources.
+      const busy=()=>propertyJobs().filter(j=>!j.manual&&Date.now()-j.started<60000&&/^(Opening search|Reading listing|Waiting for matching property details)$/.test(j.status)).length>=3;
+      for(let wait=0;wait<65&&valid()&&busy();wait++)await new Promise(resolve=>setTimeout(resolve,1000));
+      if(!valid())return;
+      if(busy()){propertyFallbacks.delete(address);return;}
+      if(sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).some(s=>s.result))return;
+      const token=openPropertyTabs(false,source);if(!token)continue;
+      for(let i=0;i<65&&valid();i++){
+        const job=propertyJobs().find(j=>j.token===token);
+        if(!job||!/^(Opening search|Reading listing|Waiting for matching property details)$/.test(job.status))break;
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
+      if(valid())refreshListing();
+    }}finally{if(!valid())propertyFallbacks.delete(address);}
   }
   function resumeAutomaticChecks(){
     if(!panel||!lead||document.hidden)return;
+    discoverTerritory();
     const address=clean(panel.querySelector('#spa-address')?.value),now=Date.now();
     const distance=estimateRequests.get(address),housing=housingChecks.get(address);
     if(distance?.retryAt&&distance.retryAt<=now)automaticDistance();
-    if(housing?.retryAt&&housing.retryAt<=now)automaticHousing();
+    if(housing&&now>=(housing.refreshAt||housing.started+LISTING_TTL)&&!Object.values(housing.statuses||{}).some(s=>s==='Checking'||s==='Queued')){propertyFallbacks.delete(address);automaticHousing();}
+    else{
+      if(address&&!propertyFallbacks.has(address))automaticPropertyFallback(address).catch(()=>{});
+      if(housing?.retryAt&&housing.retryAt<=now)automaticHousing();
+    }
   }
-  function housingStatus(address){const state=housingChecks.get(address);return state?'<small>'+esc(Object.entries(state.statuses).map(([site,status])=>site+': '+status).join(' · '))+'<br>'+esc('Check started '+new Date(state.started).toLocaleTimeString())+'</small>':'';}
+  function housingStatus(address){
+    const state=housingChecks.get(address);if(!state)return '';
+    const verified=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now());
+    return '<small>'+esc(Object.entries(state.statuses).map(([site,status])=>site+': '+(verified.some(s=>s.source===site&&s.result)?'Verified':status)).join(' · '))+'</small>';
+  }
   function refreshListing(){
     if(!panel||!lead)return;
     const box=panel.querySelector('#spa-extracted');if(!box)return;
     const address=panel.querySelector('#spa-address')?.value||lead.address;
     const saved=savedValue(LISTINGS_KEY,[]);
     const sources=sourceResults(saved,address,Date.now());matchedListings=sources.map(s=>s.result).filter(Boolean);matchedListing=matchedListings[0]||null;
+    showAddressCheck();
     lead.listingTypes=matchedListings.map(r=>r.type);
-    const summary=propertyCheckSummary(matchedListings,housingChecks.get(clean(address)));
+    const summary=propertyCheckSummary(matchedListings,housingChecks.get(clean(address)),lead.type);
     lead.propertyCheck=summary;
     const conflict=matchedListings.some((a,i)=>matchedListings.slice(i+1).some(b=>propertyLabel(a.type).toLowerCase()!==propertyLabel(b.type).toLowerCase()));
     box.dataset.tone=matchedListings.some(r=>manufacturedType(r.type+' '+r.style))?'red':'';
-    if(!matchedListings.length){box.innerHTML='<strong>'+esc(summary.label)+'</strong><details><summary>Check details</summary>'+housingStatus(address)+'</details>';updateHeader();return;}
+    if(!matchedListings.length){const checking=Object.values(housingChecks.get(clean(address))?.statuses||{}).some(s=>s==='Checking'||s==='Queued');box.innerHTML='<strong>'+esc(checking?'Checking property…':summary.label)+'</strong>';box.title=Object.entries(housingChecks.get(clean(address))?.statuses||{}).map(([site,status])=>site+': '+status).join('\n');updateHeader();return;}
     const types=[...new Set(matchedListings.map(r=>propertyLabel(r.type)))],developments=[...new Set(matchedListings.map(r=>r.development).filter(Boolean))];
-    box.innerHTML=`<strong>${esc(summary.label)}</strong><small>${esc(matchedListings.map(r=>r.source+': '+r.type).join(' · '))}</small>${conflict?'<p>Website labels differ. Review before relying on this result.</p>':`<small>${esc(typeComparison(lead.type,types[0]).text)}</small>`}${developments.length?`<p>${esc(developments.join(' · '))}</p>`:''}<details><summary>Source details</summary>${matchedListings.map(r=>`<p><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.source)}</a> · ${esc(new Date(r.readAt).toLocaleTimeString())}</p>`).join('')}<small>Street/unit and postal code matched. Check the city too. Unavailable sources do not prove a property is not a condo. Results expire after 15 minutes.</small></details>`;updateHeader();
+    box.innerHTML=`<div class="spa-property-result"><strong>${esc(conflict?'Property types differ · Review':types[0])}</strong> · <span class="spa-matched-sources">Verified by ${matchedListings.map(r=>`<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="${esc(propertyLabel(r.type)+' · '+r.address+' · '+new Date(r.readAt).toLocaleTimeString())}">${esc(r.source)}</a>`).join(' · ')}</span></div>${conflict?`<small>${esc(matchedListings.map(r=>r.source+': '+propertyLabel(r.type)).join(' · '))}</small>`:''}${developments.length?`<details><summary>Development details</summary><p>${esc(developments.join(' · '))}</p></details>`:''}`;box.title=typeComparison(lead.type,types[0]).text;updateHeader();
   }
-  function updateHeader(){const retry=panel.querySelector('#spa-distance-retry');if(retry){retry.hidden=!distances.get(distanceKey())?.error;retry.style.display=retry.hidden?'none':'';}const facts=panel.querySelector('#spa-extracted');if(facts&&matchedListings.length){let status=facts.querySelector('.housing-status');if(!status){status=document.createElement('div');status.className='housing-status';(facts.querySelector('details')||facts).append(status);}status.innerHTML=housingStatus(panel.querySelector('#spa-address')?.value||lead.address);}const s=headerSummary(lead,distances.get(distanceKey()));panel.querySelector('#spa-title').textContent=s.title;panel.querySelector('#spa-subtitle').textContent=s.detail;panel.dataset.over=String(s.over);const stop=panel.querySelector('#spa-stop');stop.hidden=!(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));stop.textContent=stop.hidden?'':"CAN'T DO WORK · Manufactured/mobile";stop.style.display=stop.hidden?'none':'block';
+  function updateHeader(){const retry=panel.querySelector('#spa-distance-retry');if(retry){retry.hidden=!distances.get(distanceKey())?.error;retry.style.display=retry.hidden?'none':'';}const facts=panel.querySelector('#spa-extracted');if(facts)facts.querySelector('.housing-status')?.remove();const s=headerSummary(lead,distances.get(distanceKey()));panel.querySelector('#spa-title').textContent=s.title;panel.querySelector('#spa-subtitle').textContent=s.detail;panel.dataset.over=String(s.over);const stop=panel.querySelector('#spa-stop');stop.hidden=!(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));stop.textContent=stop.hidden?'':"CAN'T DO WORK · Manufactured/mobile";stop.style.display=stop.hidden?'none':'block';
     let checkBadge=panel.querySelector('#spa-check-badge');if(!checkBadge){checkBadge=document.createElement('small');checkBadge.id='spa-check-badge';panel.querySelector('.spa-heading').append(checkBadge);}
-    checkBadge.textContent=lead.propertyCheck?.warning||(!canadianLead(lead)?lead.propertyCheck?.label:'')||'';checkBadge.hidden=!checkBadge.textContent;
+    checkBadge.textContent=lead.propertyCheck?.warning||(!distanceEligible(lead)?lead.propertyCheck?.label:'')||'';checkBadge.hidden=!checkBadge.textContent;
     const warning=unitWarning(panel.querySelector('#spa-address')?.value||lead.address,lead.type,listingType,matchedListings.map(r=>r.type).join(' / '),lead.condoHint);
     const acknowledged=unitAcknowledgments.has(unitReviewKey());warning.show=warning.show&&!acknowledged;
     const badge=panel.querySelector('#spa-unit-badge');badge.hidden=!warning.show;badge.textContent=warning.show?'Check unit number':'';
@@ -1254,7 +1448,7 @@
     const unitButton=panel.querySelector('#spa-unit-reviewed');if(unitButton){unitButton.hidden=!(warning.show||acknowledged);unitButton.textContent=acknowledged?'No unit applies · Undo':'Checked: no unit applies';}
   }
   // Made by Montana. Preserve creator credit when reviewing this interface.
-  function startPanel(){styles();panel=document.createElement('aside');panel.id=ID;panel.setAttribute('aria-label','Property Assistant test panel');panel.innerHTML='<header><div class="spa-heading"><small id="spa-version">TEST · v0.7.33</small><div id="spa-compact" aria-live="polite"></div><strong id="spa-title">Property Assistant · TEST</strong><small id="spa-subtitle"></small><span id="spa-stop" class="spa-stop" style="display:none"></span></div><button data-action="mini" aria-label="Minimize">−</button></header><main></main><footer><span id="spa-notice" role="status" aria-live="polite">TEST · No company records changed.</span><button id="spa-reset-layout" title="Restore default window position and size">Reset layout</button><small id="spa-credit" style="flex-basis:100%" title="Made by Montana. Authorized internal review and testing only. No reproduction, redistribution, republication, or removal of attribution without Montana’s prior written consent. Unofficial tool.">Made by Montana</small></footer>';document.body.append(panel);restore();panel.querySelector('#spa-reset-layout').onclick=resetLayout;
+  function startPanel(){styles();panel=document.createElement('aside');panel.id=ID;panel.setAttribute('aria-label','Property Assistant test panel');panel.innerHTML='<header><div class="spa-heading"><small id="spa-version">TEST · v0.7.43</small><div id="spa-compact" aria-live="polite"></div><strong id="spa-title">Property Assistant · TEST</strong><small id="spa-subtitle"></small><span id="spa-stop" class="spa-stop" style="display:none"></span></div><button data-action="mini" aria-label="Minimize">−</button></header><main></main><footer><span id="spa-notice" role="status" aria-live="polite"></span><button id="spa-reset-layout" title="Restore default window position and size">Reset layout</button><small id="spa-credit" style="flex-basis:100%" title="Made by Montana. Authorized internal review and testing only. No reproduction, redistribution, republication, or removal of attribution without Montana’s prior written consent. Unofficial tool.">Made by Montana</small></footer>';document.body.append(panel);restore();panel.querySelector('#spa-reset-layout').onclick=resetLayout;
     const unitBadge=document.createElement('small');unitBadge.id='spa-unit-badge';unitBadge.hidden=true;panel.querySelector('.spa-heading').append(unitBadge);
     const audioControls=document.createElement('div');audioControls.className='spa-audio-settings';audioControls.innerHTML='<button type="button" id="spa-history-sound">Enable sound</button><button type="button" id="spa-history-ack" hidden>Acknowledge</button><small id="spa-audio-status" role="status"></small>';panel.querySelector('footer').append(audioControls);
     panel.querySelector('#spa-audio-status').onclick=unlockHistorySound;
@@ -1292,13 +1486,17 @@
     }
     const minimized=document.createElement('fieldset');minimized.className='spa-preferences';
     const miniLegend=document.createElement('legend');miniLegend.textContent='Compact view details';minimized.append(miniLegend);
-    for(const [key,label] of [['distance','Canadian distance'],['history','History count'],['property','Property type']]){
+    for(const [key,label] of [['distance','Canadian distance'],['property','Property type']]){
       const labelNode=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.id='spa-pref-'+key;
       input.checked=displayPreferences(savedValue('sixx-property-display-v1',{}))[key];input.onchange=()=>saveDisplay(key,input.checked);
       labelNode.append(input,document.createTextNode(' '+label));minimized.append(labelNode);
     }
-    const help=document.createElement('small');help.textContent='Important warnings always remain visible. Each main section remembers whether you leave it open or closed.';minimized.append(help);
+    minimized.title='History warnings always remain visible. Each main section remembers whether you leave it open or closed.';
     settingsBody.append(appearance,minimized);
+    const autoLabel=document.createElement('label'),autoToggle=document.createElement('input');autoToggle.id='spa-auto-tabs';autoToggle.type='checkbox';autoToggle.checked=savedValue(PROPERTY_TABS_KEY,true)===true;
+    autoLabel.title='Finds and reads matching listings automatically, one background tab at a time. Closes only tabs opened by this tool.';
+    autoToggle.onchange=()=>{if(!saveValue(PROPERTY_TABS_KEY,autoToggle.checked)){autoToggle.checked=savedValue(PROPERTY_TABS_KEY,true)===true;return;}if(autoToggle.checked&&lead){const address=clean(panel.querySelector('#spa-address')?.value);propertyFallbacks.delete(address);automaticHousing();}};
+    autoLabel.append(autoToggle,document.createTextNode(' Automatic property checks'));settingsBody.append(autoLabel);
     const resetOrder=document.createElement('button');resetOrder.type='button';resetOrder.textContent='Reset section order';
     resetOrder.onclick=()=>{if(saveValue(SECTION_ORDER_KEY,DEFAULT_SECTION_ORDER)){applySectionOrder();notice('Default section order restored.');}else notice('Could not save section order.');};settingsBody.append(resetOrder);
     const resetSizes=document.createElement('button');resetSizes.type='button';resetSizes.textContent='Reset section sizes';resetSizes.onclick=resetSectionHeights;settingsBody.append(resetSizes);
@@ -1317,14 +1515,13 @@
       button.append(colors,document.createTextNode(t.label));button.onclick=()=>{applyTheme(key);saveValue(THEME_KEY,key);};swatches.append(button);
     }
     themeLabel.after(favorite,gallery);
-    const guide=document.createElement('details'),guideTitle=document.createElement('summary'),guideText=document.createElement('p');guideTitle.textContent='Version & update help';guideText.textContent='TEST v0.7.33 · Made by Montana. Install the new test script, disable older Property Assistant copies, then refresh your lead tabs. Keep the separate historic tool if you use it. Check marks mean a matching property type was read, not permission to confirm. Red X: mobile/manufactured; amber: review needed. External checks can be unavailable. No company records are changed.';guide.append(guideTitle,guideText);settingsBody.append(guide);
+    const guide=document.createElement('details'),guideTitle=document.createElement('summary'),guideText=document.createElement('p');guideTitle.textContent='Version & update help';guideText.textContent='TEST v0.7.43 · Made by Montana. Install the new test script, disable older Property Assistant copies, then refresh your lead tabs. Keep the separate historic tool if you use it. Check marks mean a matching property type was read, not permission to confirm. Red X: mobile/manufactured; amber: review needed. External checks can be unavailable. No company records are changed.';guide.append(guideTitle,guideText);settingsBody.append(guide);
     const snapLabel=document.createElement('label'),snapInput=document.createElement('input');snapInput.type='checkbox';snapInput.checked=savedValue('sixx-property-edge-snap-v1',false)===true;snapInput.onchange=()=>{if(!saveValue('sixx-property-edge-snap-v1',snapInput.checked))notice('Could not save edge snapping preference.');};snapLabel.append(snapInput,document.createTextNode(' Snap bubble near screen edges'));settingsBody.append(snapLabel);
     const report=document.createElement('button');report.textContent='Copy issue report';report.title='Copies tool diagnostics only. No homeowner information.';report.onclick=()=>copy(safeIssueReport());settingsBody.append(report);panel.querySelector('footer').prepend(settings);
     const soundBar=document.createElement('div');soundBar.id='spa-sound-bar';
     soundBar.innerHTML='<span id="spa-sound-label">Muted</span><button id="spa-sound-switch" type="button" role="switch" aria-label="Alert sound" aria-checked="false"><span aria-hidden="true">🔇</span><i aria-hidden="true"></i><span aria-hidden="true">🔊</span></button>';
     panel.append(soundBar);soundBar.querySelector('button').onclick=()=>panel.querySelector('#spa-history-sound').click();updateHistorySound();
     const header=panel.querySelector('header');
-    setupNotifications(header);
     const settingsShortcut=document.createElement('button');settingsShortcut.textContent='⚙';settingsShortcut.title='Settings';settingsShortcut.setAttribute('aria-label','Open settings');
     settingsShortcut.onclick=()=>{setPanelMode('full');settings.open=!settings.open;if(settings.open)settingsTitle.focus();};header.append(settingsShortcut);
     header.onpointerdown=e=>{if(e.button!==0||e.target.closest('button,a'))return;const r=panel.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;header.setPointerCapture(e.pointerId);header.onpointermove=m=>{panel.style.left=m.clientX-x+'px';panel.style.top=m.clientY-y+'px';panel.style.right='auto';clamp();};header.onpointerup=header.onpointercancel=()=>{header.onpointermove=null;save();};};
@@ -1341,7 +1538,7 @@
     window.addEventListener('resize',()=>{clamp();save();});
   }
   const SECTION_ORDER_KEY='sixx-property-section-order-v1';
-  const DEFAULT_SECTION_ORDER=['distance','history','duplicates','property'];
+  const DEFAULT_SECTION_ORDER=['distance','history','preservation','duplicates','property'];
   function normalizedSectionOrder(value){
     const order=Array.isArray(value)?[...new Set(value.filter(k=>DEFAULT_SECTION_ORDER.includes(k)))]:[];
     return [...order,...DEFAULT_SECTION_ORDER.filter(k=>!order.includes(k))];
@@ -1357,6 +1554,7 @@
     const order=normalizedSectionOrder(savedValue(SECTION_ORDER_KEY,[]));
     const sections=[...main.children].filter(n=>n.dataset.orderKey);
     const wanted=order.map(k=>sections.find(n=>n.dataset.orderKey===k)).filter(Boolean);
+    if(panel.dataset.historyAlert==='true'){const index=wanted.findIndex(n=>n.dataset.orderKey==='history');if(index>0)wanted.unshift(wanted.splice(index,1)[0]);}
     if(wanted.some((n,i)=>n!==sections[i]))for(const node of wanted)main.append(node);
   }
   function moveSection(key,target,after=false){
@@ -1392,16 +1590,20 @@
     for(const observer of sectionSizeObservers)observer.disconnect();sectionSizeObservers=[];
     const savedHeights=savedValue(SECTION_HEIGHT_KEY,{});
     let preferences={};try{preferences=JSON.parse(localStorage.getItem('sixx-property-sections-v1')||'{}')||{};}catch{}
-    const definitions=[['distance','spa-distance'],['history','spa-history'],['duplicates','spa-dupes'],['property','spa-extracted']];
+    const definitions=[['distance','spa-distance'],['history','spa-history'],['preservation','spa-preservation'],['duplicates','spa-dupes'],['property','spa-extracted']];
     for(const [key,id] of definitions){
       const section=main.querySelector('#'+id)?.closest('section');if(!section)continue;
       const title=section.querySelector(':scope > strong');if(!title)continue;
       const details=document.createElement('details');details.className='spa-section';details.dataset.section=key;
-      details.open=preferences[key]!==false;
-      const summary=document.createElement('summary');summary.textContent=title.textContent;
+      details.open=typeof preferences[key]==='boolean'?preferences[key]:key==='distance';
+      const summary=document.createElement('summary'),label=document.createElement('span');label.className='spa-section-title';label.textContent=title.textContent;summary.append(label);
       const body=document.createElement('div');body.className='spa-section-body';title.remove();
       while(section.firstChild)body.append(section.firstChild);
       details.append(summary,body);section.append(details);
+      if(key==='property'){
+        const retry=body.querySelector('#spa-retry-checks');
+        if(retry){const action=retry.onclick;retry.className='spa-section-recheck';retry.textContent='↻';retry.setAttribute('aria-label','Recheck failed checks');retry.onclick=e=>{e.preventDefault();e.stopPropagation();action?.call(retry,e);};panel.querySelector('header').append(retry);}
+      }
       const height=sectionHeight(savedHeights?.[key]);if(height)body.style.height=height+'px';
       body.title='Drag the bottom-right corner to resize this section';
       summary.title='Click to expand or collapse';
@@ -1420,50 +1622,109 @@
     }
     applySectionOrder();
   }
+  function preservationCheck(current){
+    const line=clean(current.cityLine),region=clean(current.region);
+    const sf=/^San\s+Francisco(?:\s*,?\s+CA|\s*,\s*California)\b/i.test(line);
+    if(sf)return {kind:'sf',title:'SF classification check',message:'Check every San Francisco city property in PIM before confirming.',url:'https://sfplanninggis.org/pim/?search='+encodeURIComponent(current.street)+'&tab=Historic%20Preservation',guidance:'Class A: use SF Class A - Follow Up first. Ask original vs replaced vinyl/aluminum and street visibility. Record class, material and visibility in Yellow Box. Do not remove a Class A lead without asking about the windows. Unclear original/non-visible cases need leader review.',source:'https://confirmdailycalender.netlify.app/sf-class-a-properties'};
+    const city=line.match(/^(Bronx|Manhattan|New York(?: City)?|Queens|Brooklyn)(?:\s*,?\s+NY|\s*,\s*New York)\b/i)?.[1]?.toLowerCase();
+    if(!city)return null;
+    const nj=/\b(?:NJ|New Jersey)\b/i.test(region),li=/\b(?:LI|Long Island)\b/i.test(region);
+    const applicable=nj&&!li?['bronx','manhattan','new york','new york city'].includes(city):li&&!nj?['queens','brooklyn','bronx'].includes(city):true;
+    const market=nj&&!li?'NJ':li&&!nj?'LI':'Confirm assigned region';
+    return {kind:'ny',title:'NY historic check · '+market,message:applicable?'Check individual-landmark and historic-district status before confirming.':'City/assigned region differs from saved wiki scope. Verify the assigned market with a leader.',url:'https://experience.arcgis.com/experience/fa1bcaad31374a88839da3f0166e640a/page/Page',guidance:market==='NJ'?'Saved NJ wiki: if historic, discuss no street-facing replacement and no all-wood product; document agreement. Historic-district previous-sale exception requires verifying history and scope.':market==='LI'?'Saved LI wiki: historic/landmark properties need customer contact and Andersen referral. Previous sale: ask a coach first. Follow the wiki contact, disposition and quarantine process.':'Bronx may belong to NJ or LI. Check the assigned sales region before applying policy. Do not infer regional policy from postal code.',source:'https://confirmdailycalender.netlify.app/confirm-wiki'};
+  }
+  const preservationResults=new Map();
+  async function sfBackgroundCheck(current,check){
+    if(typeof GM_openInTab!=='function')throw Error('Background tab permission unavailable');
+    const token=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2),key='sixx-sf-job-'+token;
+    saveValue(key,{street:current.street,createdAt:Date.now()});
+    const tab=GM_openInTab(check.url+'&sixx-preservation-job='+encodeURIComponent(token),{active:false,insert:false,setParent:true});
+    try{
+      for(let i=0;i<45;i++){
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        if(lead?.id!==current.id||lead?.address!==current.address)throw Error('Lead changed');
+        const result=savedValue(key,null);
+        if(result?.message)return result.message;
+      }
+      throw Error('SF map did not return a readable result');
+    }finally{try{tab?.close();}catch{}saveValue(key,null);}
+  }
+  function historicRecordMatch(record,current){
+    return normAddress(record.Address)===normAddress(current.street)&&String(record.ZipCode)===String(current.physicalZip||current.zip).replace(/-\d{4}$/,'');
+  }
+  async function automaticPreservation(){
+    const current=lead,check=current&&preservationCheck(current);if(!check||!panel)return;
+    const key=JSON.stringify([current.id,current.address]);
+    const show=text=>{if(lead?.id===current.id&&lead?.address===current.address){const el=panel.querySelector('#spa-preservation-status');if(el)el.textContent=text;refreshWorkflow();}};
+    if(preservationResults.has(key)){show(preservationResults.get(key));return;}
+    if(current.uncertain||!current.street){show('Address needs review before historic lookup.');return;}
+    preservationResults.set(key,'Checking official map data…');show('Checking official map data…');
+    let message;
+    try{
+      if(check.kind==='sf'){
+        message=await sfBackgroundCheck(current,check);
+      }else{
+        const number=current.street.match(/^\d+[A-Za-z]?(?:-\d+)?\b/)?.[0];if(!number)throw Error('Address incomplete');
+        const zip=String(current.physicalZip||current.zip).replace(/-\d{4}$/,'');if(!/^\d{5}$/.test(zip))throw Error('Physical ZIP needs review');
+        const params=new URLSearchParams({f:'json',where:"UPPER(Address) LIKE '"+number.toUpperCase()+" %' AND ZipCode = "+Number(zip),outFields:'Address,ZipCode,HD_FLAG,IL_FLAG,Hist_Dist',returnGeometry:'false',resultRecordCount:'100'});
+        const result=await estimateJson('https://services5.arcgis.com/Oos4pNA2538iVFA1/arcgis/rest/services/LPC_HistoricBuildings_Service/FeatureServer/0/query?'+params);
+        if(result.error||!Array.isArray(result.features)||result.exceededTransferLimit)throw Error('Official result incomplete');
+        const records=result.features.map(f=>f.attributes).filter(r=>historicRecordMatch(r,current));
+        const flags=records.flatMap(r=>[Number(r.IL_FLAG)===1?'Individual landmark':'',Number(r.HD_FLAG)===1?'Historic district'+(r.Hist_Dist?' · '+r.Hist_Dist:''):''].filter(Boolean));
+        message=flags.length?[...new Set(flags)].join(' · ')+' — NYC LPC. Review before confirming.':'No exact historic record verified automatically. Check the official map; this is not clearance.';
+      }
+    }catch{message='Automatic historic lookup unavailable. Verify in the official map; status remains unverified.';}
+    preservationResults.set(key,message);show(message);
+  }
+  function preservationMarkup(current){
+    const check=preservationCheck(current);if(!check)return '';
+    return '<section><strong>'+esc(check.title)+'</strong><div id="spa-preservation"><p>'+esc(check.message)+'</p><small id="spa-preservation-status" role="status">Checking official map data…</small><div class="row"><button type="button" id="spa-preservation-verify">'+(check.kind==='sf'?'Verify in SF PIM':'Copy address & open map')+'</button></div><details><summary>Guidance & source</summary><p>'+esc(check.guidance)+'</p><p>Match the exact property. A missing map result is not clearance. Check SD, ND and two-days-out leads. Existing notes are not an independently verified map result.</p><a target="_blank" rel="noopener noreferrer" href="'+esc(check.source)+'">Company guidance</a><small>Scope: downloaded Confirmation Wiki / Confirm Tasks / Class A Checks and NJ/LI Historic Check (2023). SF instructions cross-checked November 20, 2026.</small></details></div></section>';
+  }
   function renderLead(){
+    panel.querySelector('header #spa-retry-checks')?.remove();
     const main=panel.querySelector('main');
     main.innerHTML=`
     <input id="spa-address" type="hidden" value="${esc(lead.address)}">
-    ${canadianLead(lead)?`<section><strong>Canada distance</strong><div id="spa-distance" class="status">Calculating automatically…</div><button id="spa-route">Verify in Maps</button><button id="spa-distance-retry" hidden>Retry</button></section>`:''}
+    ${preservationMarkup(lead)}
+    ${distanceEligible(lead)?`<section><strong>Canada distance</strong><div id="spa-distance" class="status">Calculating automatically…</div><button id="spa-route">Verify in Maps</button><details><summary>Distance source &amp; details</summary><small id="spa-distance-details"></small><small>Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · OSRM routing</small></details></section>`:''}
     <section><strong>History &amp; warnings</strong><div id="spa-history" aria-live="polite">Reading history…</div></section>
-    <section><strong>Duplicate leads</strong><div id="spa-dupes" class="status">Checking automatically…</div><button id="spa-recheck">Recheck</button></section>
+    <section><strong>Duplicate leads</strong><div id="spa-dupes" class="status">Checking automatically…</div></section>
     <section><strong>Property &amp; address</strong><div id="spa-extracted" class="status">Checking automatically…</div>
     <small id="spa-address-status" role="status">Checking address…</small>
-    <div class="row"><select id="spa-source" aria-label="Verification source"><option value="zillow">Zillow</option><option value="redfin">Redfin</option><option value="realtor">Realtor.com</option><option value="maps">Google Maps</option></select><button id="spa-verify">Verify</button><button id="spa-retry-checks">Retry</button></div>
+    <button id="spa-retry-checks">Recheck</button>
     <div id="spa-unit-warning" class="status" role="status" hidden></div><button id="spa-unit-reviewed" hidden>Checked: no unit applies</button>
-    <details><summary>Auto-open options</summary><label class="spa-tab-toggle"><input id="spa-auto-tabs" type="checkbox"> Auto-open selected site</label><small>Shares the address with Google and the selected site.</small><small id="spa-tabs-status" role="status"></small></details></section>`;
+    <small id="spa-tabs-status" hidden></small></section>`;
     const get=id=>panel.querySelector('#'+id);
-    const savedSource=savedValue(PROPERTY_SOURCE_KEY,'');
-    get('spa-source').value=['zillow','redfin','realtor','maps'].includes(savedSource)?savedSource:canadianLead(lead)?'redfin':'zillow';
-    get('spa-source').onchange=()=>{if(saveValue(PROPERTY_SOURCE_KEY,get('spa-source').value))openPropertyTabs(false);};
-    get('spa-auto-tabs').checked=savedValue(PROPERTY_TABS_KEY,false)===true;
-    get('spa-auto-tabs').onchange=e=>{if(!saveValue(PROPERTY_TABS_KEY,e.target.checked)){e.target.checked=false;return;}if(e.target.checked)openPropertyTabs(false);};
-    get('spa-verify').onclick=()=>{const address=clean(get('spa-address').value);if(!lead.street||!address){notice('Address missing on this lead.');return;}window.open(searchUrl(get('spa-source').value,address),'_blank','noopener');};
-    get('spa-unit-reviewed').onclick=()=>{const key=unitReviewKey();if(unitAcknowledgments.has(key))unitAcknowledgments.delete(key);else unitAcknowledgments.add(key);updateHeader();};
-    get('spa-recheck').onclick=()=>duplicateCheck();
-    get('spa-retry-checks').onclick=e=>{const button=e.currentTarget;button.disabled=true;retryFailedChecks();setTimeout(()=>{if(button.isConnected)button.disabled=false;},30000);};
-    if(get('spa-distance-retry'))get('spa-distance-retry').onclick=async e=>{
-      const button=e.currentTarget,address=clean(get('spa-address').value),key=distanceKey();
-      if(button.disabled||!distances.get(key)?.error)return;
-      button.disabled=true;estimateRequests.delete(address);distances.delete(key);
-      try{await automaticDistance();}finally{setTimeout(()=>{if(button.isConnected)button.disabled=false;},30000);}
+    const check=preservationCheck(lead);
+    if(check)get('spa-preservation-verify').onclick=()=>{
+      if(!lead.street||lead.uncertain){notice('Physical address needs review before lookup.');return;}
+      window.open(check.url,'_blank','noopener');
+      if(check.kind==='ny')navigator.clipboard.writeText(lead.address).then(()=>notice('Address copied. Paste into the map; verify property coverage.'),()=>notice('Clipboard unavailable. Copy the address from the lead and paste into the map.'));
     };
-    for(const [id,title] of Object.entries({'spa-route':'Optional: compare the route in Google Maps','spa-distance-retry':'Try the automatic distance lookup again','spa-verify':'Open the selected website search for this address','spa-retry-checks':'Retry failed checks without clearing successful results','spa-source':'Choose the website used by Verify','spa-recheck':'Look for duplicate leads again'}))if(get(id))get(id).title=title;
+    get('spa-unit-reviewed').onclick=()=>{const key=unitReviewKey();if(unitAcknowledgments.has(key))unitAcknowledgments.delete(key);else unitAcknowledgments.add(key);updateHeader();};
+    get('spa-retry-checks').onclick=e=>{const button=e.currentTarget;button.disabled=true;retryFailedChecks();setTimeout(()=>{if(button.isConnected)button.disabled=false;},30000);};
+    for(const [id,title] of Object.entries({'spa-route':'Optional: compare the route in Google Maps','spa-distance-retry':'Try the automatic distance lookup again','spa-retry-checks':'Retry failed checks without clearing successful results','spa-recheck':'Look for duplicate leads again'}))if(get(id))get(id).title=title;
     if(get('spa-route'))get('spa-route').onclick=()=>window.open(routeUrl(get('spa-address').value),'_blank','noopener');
-    if(canadianLead(lead)){
+    if(distanceEligible(lead)){
       let warning=panel.querySelector('#spa-territory-warning');if(!warning){warning=document.createElement('small');warning.id='spa-territory-warning';panel.querySelector('.spa-heading').append(warning);}
       warning.textContent='150 km cutoff: Central GTA only.';
+    }else if(gtaMarket(lead.region)&&!lead.territory){
+      let warning=panel.querySelector('#spa-territory-warning');if(!warning){warning=document.createElement('small');warning.id='spa-territory-warning';panel.querySelector('.spa-heading').append(warning);}
+      warning.textContent='GTA tag unverified';warning.title='Distance stays hidden until the appointment tag identifies Central GTA.';
     }else panel.querySelector('#spa-territory-warning')?.remove();
     setupSections(main);
-    refreshHistory();refreshListing();refreshRoute();updateHeader();automaticDistance();automaticHousing();automaticAddressCheck();
+    refreshHistory();refreshListing();refreshRoute();updateHeader();discoverTerritory();automaticPreservation();automaticDistance();automaticHousing();automaticAddressCheck();
   }
-  async function duplicateCheck(){controller?.abort();const token=++generation,current=lead;const box=panel.querySelector('#spa-dupes');
+  async function duplicateCheck(){controller?.abort();const token=++generation,current=lead;const box=panel.querySelector('#spa-dupes');box.dataset.strongCount='0';updateSectionFlags(notificationItems);
     if(!current.id||!current.lastName||!current.street||!current.zip){box.textContent='Unavailable: name, address, postal code or lead ID missing.';return;}
     box.textContent='Checking Enabled+…';box.dataset.tone='';controller=new AbortController();const requestController=controller;const timer=setTimeout(()=>requestController.abort(),15000);
     try{const res=await fetch('/Services/NewLeadHelperService.asmx/GetDuplicateLeads',{method:'POST',credentials:'same-origin',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({FirstName:'',LastName:current.lastName,Address:current.street,ZipCode:current.zip,Phone:current.phones[0]||''})});if(!res.ok)throw Error('Service returned '+res.status);const data=await res.json();if(!Array.isArray(data.d))throw Error('Unexpected response format');if(token!==generation)return;
-      const seen=new Set();const matches=data.d.filter(r=>r&&/^\d+$/.test(String(r.LeadID))&&String(r.LeadID)!==current.id&&!seen.has(String(r.LeadID))&&seen.add(String(r.LeadID))).map(r=>compareCandidate(r,current));
-      box.dataset.tone=matches.length?'':'green';box.innerHTML=matches.length?matches.map(m=>`<p><a href="https://www.enabledplus.com/Lead?L=${encodeURIComponent(m.id)}" target="_blank" rel="noopener">Lead ${esc(m.id)}</a>: ${m.strong?'Strong match; review record':esc(m.differences.join(', '))}</p>`).join(''):'No other candidates returned by Enabled+. Not a guarantee that none exist.';
-    }catch(error){if(token===generation)box.textContent='Check unavailable: '+(error.name==='AbortError'?'timed out or cancelled':error.message)+'. Use Recheck.';}finally{clearTimeout(timer);}
+      const identityLead=duplicateIdentityLead(data.d,current);
+      const seen=new Set();const matches=data.d.filter(r=>r&&/^\d+$/.test(String(r.LeadID))&&String(r.LeadID)!==current.id&&!seen.has(String(r.LeadID))&&seen.add(String(r.LeadID))).map(r=>compareCandidate(r,identityLead));
+      box.dataset.strongCount=String(matches.filter(m=>m.strong).length);
+      box.dataset.tone=matches.length||!identityLead.phones.length?'':'green';box.innerHTML=matches.length?matches.map(m=>`<p><a href="https://www.enabledplus.com/Lead?L=${encodeURIComponent(m.id)}" target="_blank" rel="noopener">Lead ${esc(m.id)}</a>: ${m.strong?'Name, phone and address match; review record':esc(m.differences.join(', '))}</p>`).join(''):'No other candidates returned by Enabled+. Not a guarantee that none exist.';
+      if(!identityLead.phones.length)box.innerHTML+='<small>Phone unavailable. Exact duplicate cannot be verified.</small>';
+    }catch(error){if(token===generation)box.textContent='Check unavailable: '+(error.name==='AbortError'?'timed out or cancelled':error.message)+'. Use Recheck.';}finally{clearTimeout(timer);if(token===generation)updateSectionFlags(notificationItems);}
   }
   function scan(){
     if(!document.body)return;
@@ -1475,14 +1736,34 @@
       generation++;controller?.abort();lead=next;listingType='';matchedListing=null;matchedListings=[];
       renderLead();identity=key; // Only cache successful rendering so the next scan can retry a failure.
       duplicateCheck().catch(()=>notice('Duplicate lookup unavailable. Other checks remain available.'));
-      notice(startupIssues.size?'v0.7.33 · '+[...startupIssues].join('; '):'v0.7.33 TEST · Read-only');
-    }catch(error){identity='';setHistoryAlarm('');if(panel?.querySelector('#spa-notice'))notice('v0.7.33 · Lead reader could not finish ('+String(error?.name||'Error')+'). Retrying automatically.');}
+      notice(startupIssues.size?'v0.7.43 · '+[...startupIssues].join('; '):'');
+    }catch(error){identity='';setHistoryAlarm('');if(panel?.querySelector('#spa-notice'))notice('v0.7.43 · Lead reader could not finish ('+String(error?.name||'Error')+'). Retrying automatically.');}
   }
   function schedule(){clearTimeout(scanTimer);scanTimer=setTimeout(scan,600);}
+  if(location.hostname==='sfplanninggis.org'&&location.pathname.startsWith('/pim/')){
+    const token=new URLSearchParams(location.search).get('sixx-preservation-job');if(!token)return;
+    const key='sixx-sf-job-'+token,job=savedValue(key,null);
+    if(!job||Date.now()-job.createdAt>60000)return;
+    let finished=false;
+    const inspect=()=>{
+      if(finished)return;
+      const report=clean(document.querySelector('.ReportFor_Loc')?.textContent),rating=clean(document.querySelector('#histreslink')?.textContent);
+      if(normAddress(report)!==normAddress(job.street)||!/^([ABC])\s*-/.test(rating))return;
+      const rows=[...document.querySelectorAll('#HistoricEvaluation .divTableRow')];
+      const addressRow=rows.find(r=>clean(r.firstElementChild?.textContent)==='Address:');
+      const recorded=clean(addressRow?.lastElementChild?.textContent);
+      const mismatch=!recorded||normAddress(recorded)!==normAddress(job.street);
+      const message='SF PIM · '+rating+(mismatch?' · Map record address differs ('+recorded+'). Verify parcel before relying on this result.':' · Official map result; review company guidance.');
+      finished=true;saveValue(key,{...job,message});
+    };
+    inspect();const observer=new MutationObserver(inspect);observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true});setTimeout(()=>observer.disconnect(),55000);return;
+  }
   if(location.hostname==='www.enabledplus.com'&&/\/WebForms\/AppointmentCalendar\.aspx$/i.test(location.pathname)){
+    captureTerritories();let territoryTimer;
+    new MutationObserver(()=>{clearTimeout(territoryTimer);territoryTimer=setTimeout(()=>captureTerritories(),500);}).observe(document.documentElement,{childList:true,subtree:true});
     // Observe only the appointment the user opens. Never change or intercept navigation.
     const capture=e=>{
-      const a=e.target.closest?.('a[href*="LeadLockHandler"]');if(!a)return;
+      const a=e.target.closest?.('a[href*="LeadLockHandler"]');if(!a)return;captureTerritories();
       const table=a.closest('table');if(!table)return;
       const record=calendarAssignment(a.href,[...table.rows].map(r=>r.innerText),Date.now());
       try{if(record)localStorage.setItem('sixx-calendar-consultant-v1',JSON.stringify(record));else localStorage.removeItem('sixx-calendar-consultant-v1');}catch{}
@@ -1531,13 +1812,17 @@
       if(tabJob){
         if(!propertyJobAllowed(tabJob))return;
         if(source!==tabJob.source){updatePropertyJob(jobToken,'Listing source mismatch');return;}
+        const pageHeading=clean((document.title||'')+' '+(document.querySelector('h1')?.textContent||''));
+        if(propertyChallenge(pageHeading,document.body?.innerText)){
+          updatePropertyJob(jobToken,'Source unavailable; another source may verify');return;
+        }
         result=housingFacts(document,location.origin+location.pathname,tabJob.address);
         if(!result){updatePropertyJob(jobToken,'Waiting for matching property details');return;}
       }
       else if(source==='Redfin')result=parseRedfinFacts(document.querySelector('h1')?.innerText||'',
         [...document.querySelectorAll('#house-info .keyDetails-row')].map(n=>n.innerText),
         [...document.querySelectorAll('li')].map(n=>clean(n.innerText)).filter(s=>/^(?:Style|Subdivision(?: Name)?|Development(?: Name)?|Community Name|HOA Name|Association Name)\s*:/i.test(s)),location.origin+location.pathname,Date.now());
-      else if(source==='Zillow')result=parseVisibleListing(document.querySelector('h1')?.innerText||'',[...document.querySelectorAll('[aria-label="At a glance facts"] [role="listitem"]')].map(n=>clean(n.innerText)),[],location.origin+location.pathname,Date.now());
+      else if(source==='Zillow')result=zillowFacts(document,location.origin+location.pathname,Date.now());
       else {
         // Conservative semantic reader. If labelled property facts are absent, keep unknown.
         const root=document.querySelector('main');
@@ -1557,7 +1842,7 @@
   watchValue(LISTINGS_KEY,refreshListing);
   watchValue(SECTION_ORDER_KEY,applySectionOrder);
   watchValue(ROUTES_KEY,refreshRoute);
-  if(startupIssues.size&&panel)notice('v0.7.33 · '+[...startupIssues].join('; '));
+  if(startupIssues.size&&panel)notice('v0.7.43 · '+[...startupIssues].join('; '));
   watchValue(HISTORY_SOUND_KEY,updateHistorySound);
   document.addEventListener('pointerdown',unlockHistorySound,{passive:true});document.addEventListener('keydown',unlockHistorySound);
   window.addEventListener('blur',stopHistorySound);window.addEventListener('focus',updateHistorySound);window.addEventListener('pagehide',stopHistorySound);
@@ -1565,8 +1850,7 @@
   window.addEventListener('focus',schedule);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule();});
   watchValue(THEME_KEY,()=>applyTheme(savedValue(THEME_KEY,'destiny')));
-  watchValue(PROPERTY_SOURCE_KEY,()=>{const select=panel?.querySelector('#spa-source'),value=savedValue(PROPERTY_SOURCE_KEY,'');if(select&&['zillow','redfin','realtor','maps'].includes(value))select.value=value;});
-  watchValue(PROPERTY_TABS_KEY,()=>{const toggle=panel?.querySelector('#spa-auto-tabs');if(toggle)toggle.checked=savedValue(PROPERTY_TABS_KEY,false)===true;});
+  watchValue(PROPERTY_TABS_KEY,()=>{const toggle=panel?.querySelector('#spa-auto-tabs');if(toggle)toggle.checked=savedValue(PROPERTY_TABS_KEY,true)===true;});
   watchValue(PROPERTY_JOBS_KEY,()=>{const status=panel?.querySelector('#spa-tabs-status');if(status&&lead){const id=listingIdentity(panel.querySelector('#spa-address')?.value);status.textContent=propertyJobs().filter(j=>j.identity===id).map(j=>j.source+': '+j.status).join(' · ');}});
   window.addEventListener('focus',refreshRoute);
   setInterval(()=>{if(!document.hidden)refreshRoute();},60000);
