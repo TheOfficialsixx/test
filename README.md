@@ -1,6 +1,6 @@
 # Property Assistant TEST
 
-Made by Montana. Version **0.7.43**, review build.
+Made by Montana. Version **0.7.47**, review build.
 
 [Download / install the Tampermonkey script](https://raw.githubusercontent.com/TheOfficialsixx/test/main/enabledplus-property-assistant.test.user.js)
 
@@ -22,11 +22,11 @@ A blocked site, human-verification page, missing listing or unreadable property 
 - Read-only duplicate lookup. Strong alerts require matching normalized name, phone and address.
 - Mobile/manufactured warnings and conditional unit-number guidance. Not every condo or townhouse needs a unit number.
 - Fifty illustrated themes, resizable full and compact views, a circular view, saved section order and window position, and a persistent mute preference.
-- No company-record edits.
+- Integrated company interaction-note and contract-ready name/address updates can save changes to leads. Settings include pause and note-backup/undo controls; this build is not read-only.
 
 ## Testing and limits
 
-42 automated test files passed for this build. Local browser tests checked the cleaned-up layout, expandable history bar, single retry control and preservation of verified results. Saved real-page replays checked listing readers and history extraction. The previous automatic-flow integration tests verified source fallback, owned-tab cleanup and an unattended 15-minute refresh.
+47 automated test files passed for this build. Local browser tests checked the cleaned-up layout, expandable history bar, single retry control and preservation of verified results. Saved real-page replays checked listing readers and history extraction. The previous automatic-flow integration tests verified source fallback, owned-tab cleanup and an unattended 15-minute refresh.
 
 These browser integration tests use synthetic pages and emulated Tampermonkey functions. The latest build has not yet completed an installed Tampermonkey end-to-end test on live Enabled+ leads. Public property websites can block access or lack readable listings; availability is not guaranteed.
 
@@ -37,3 +37,14 @@ Address checks send the physical address to external search, housing, geocoding,
 This update is for **TheOfficialsixx/test only**. The separate Canada and historic repositories are unchanged. No automatic update URL is configured for this review build.
 
 Unofficial tool, not endorsed by Enabled+ or Renewal by Andersen. See PROPERTY-ASSISTANT-NOTICE.md for attribution and review terms.
+
+## New in 0.7.47
+
+- Wider, shorter main panel with responsive two-column sections, retaining themes, saved layout, minimized views and mute controls.
+- Ten quick forms: Pull Up, OB Set, Cancel Save, Cancelled Lead, Result Change, Rep to Result, Bad Lead, Glitch Lead, Appointment Credit and Out of Territory. Forms are prefilled for review; submission remains manual. Per-form handoffs prevent details from different leads mixing.
+- Separate appointment-calendar glitch checks, excluding ridealongs and crossed-out appointments. Incomplete or unavailable calendar coverage stays unverified. Duplicate lead-record checks remain separate.
+- Company toolkit detection avoids a second calendar scan where the company toolkit is present.
+- Company SMS templates, promotions and messaging webhooks are excluded.
+- Selected functions adapted from ConfirmationMGR Previous Interactions 4.1, Historic Check 2.1 and Confirmation Text Toolkit 10.9.5; original attribution retained in code.
+
+The 47 automated test files and synthetic browser layout/scroll checks passed. Live company form autofill and the combined installed workflow still need validation before broad rollout.

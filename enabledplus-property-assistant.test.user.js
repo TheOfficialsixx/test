@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Enabled+ Property Assistant TEST
 // @namespace    sixx.enabledplus.tools.test
-// @version      0.7.43
-// @description  Read-only history warnings, duplicate candidates, automatic property checks and Canadian distance estimates.
+// @version      0.7.47
+// @description  Combined history, contract-ready updates, historic/property checks, duplicates and Canadian distances.
 // @author       Montana (Sixx)
 // @match        https://www.enabledplus.com/Lead*
 // @match        https://www.enabledplus.com/WebForms/AppointmentCalendar.aspx*
@@ -13,6 +13,11 @@
 // @match        https://www.google.com/maps/*
 // @match        https://www.google.com/search*
 // @match        https://sfplanninggis.org/pim/*
+// @match        https://forms.monday.com/forms/*
+// @noframes
+// @grant        GM_registerMenuCommand
+// @grant        GM_setClipboard
+// @grant        unsafeWindow
 // @run-at       document-idle
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -28,6 +33,14 @@
 // @connect      www.realtor.com
 // @connect      services5.arcgis.com
 // @connect      sfplanninggis.org
+// @connect      data.sf.gov
+// @connect      data.sfgov.org
+// @connect      geocoding.geo.census.gov
+// @connect      pub.sagis.org
+// @connect      data.cityofnewyork.us
+// @connect      geosearch.planninglabs.nyc
+// @connect      www.arcgis.com
+// @connect      *.arcgis.com
 // ==/UserScript==
 
 // Made by Montana. Provided for authorized internal review and testing.
@@ -203,7 +216,8 @@
       if(!manual&&tab?.close){const finish=()=>{
         const job=propertyJobs().find(j=>j.token===token);
         const verified=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now()).filter(s=>s.result);
-        if(verified.length){updatePropertyJob(token,verified.some(s=>s.source===source)?'Matched':'Verified by another source');try{tab.close();}catch{}return;}
+        if(verified.some(s=>s.source===source)){updatePropertyJob(token,'Matched');return;}
+        if(verified.length){updatePropertyJob(token,'Verified by another source');try{tab.close();}catch{}return;}
         if(job&&!propertyJobAllowed(job)){updatePropertyJob(token,'Automatic tabs switched off');try{tab.close();}catch{}return;}
         if(job&&clean(panel?.querySelector('#spa-address')?.value)!==address){updatePropertyJob(token,'Lead changed; check cancelled');try{tab.close();}catch{}return;}
         if(!job||clean(panel?.querySelector('#spa-address')?.value)!==address||Date.now()-job.started>=60000||!/^(Opening search|Reading listing|Waiting for matching property details)$/.test(job.status)){
@@ -253,8 +267,8 @@
   }
   function geocodeMatches(place,address){
     const a=place?.address;if(!a?.house_number||!a.road||!a.postcode)return false;
-    const geocoded=clean(a.house_number)+' '+clean(a.road)+', '+clean(a.postcode);
-    return !!listingIdentity(address)&&listingIdentity(geocoded)===listingIdentity(address);
+    const code=[...String(address).matchAll(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].at(-1)?.[0];
+    return !!code&&normAddress(clean(a.house_number)+' '+clean(a.road))===normAddress(String(address).split(',')[0])&&postal(a.postcode)===postal(code);
   }
   function distanceCandidate(places,address){
     if(!Array.isArray(places))return null;
@@ -372,7 +386,8 @@
   function listingIdentity(address) {
     const code=[...String(address).matchAll(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].at(-1)?.[0];
     const street=clean(String(address).split(',')[0]);
-    return code&&/^\d+[A-Z]?(?:-\d+[A-Z]?)?\s/i.test(street)?normAddress(street)+'|'+postal(code):'';
+    const locality=clean(String(address).slice(String(address).indexOf(',')+1).replace(code||'','').replace(/\b(?:USA|United States|Canada)\b/gi,''));
+    return code&&String(address).includes(',')&&locality&&/^\d+[A-Z]?(?:-\d+[A-Z]?)?\s/i.test(street)?normAddress(street)+'|'+normAddress(locality)+'|'+postal(code):'';
   }
   function parseRedfinFacts(address,rows,facts,url,now) {
     const propertyRows=rows.map(clean).filter(s=>/Property Type\s*$/i.test(s));
@@ -384,7 +399,7 @@
     return {identity,address:clean(address),type:types[0],style:styles.join(' / '),development:[...new Set(developments)].join('; '),url,source:'Redfin',readAt:now};
   }
   function usableListing(result,address,now) {
-    if(!result||typeof result.type!=='string'||!clean(result.type)||!Number.isFinite(result.readAt)||now-result.readAt>15*60*1000||result.readAt>now+1000||!listingIdentity(address)||result.identity!==listingIdentity(address))return false;
+    if(!result||typeof result.type!=='string'||!clean(result.type)||!Number.isFinite(result.readAt)||now-result.readAt>15*60*1000||result.readAt>now+1000||!listingIdentity(address)||result.identity!==listingIdentity(address)||listingIdentity(result.address)!==listingIdentity(address))return false;
     try {return listingSource(result.url)===result.source&&!!result.source;}catch{return false;}
   }
   function listingSource(url) {
@@ -403,6 +418,7 @@
   function propertyLabel(value){
     const v=clean(value);
     if(/^single[ -]?family(?: residential| home| residence)?$/i.test(v))return 'Single family home';
+    if(/^multi[ -]?family(?:\s*(?:home|residential|residence))?(?:\s*\(\s*\d+\s*[-–]\s*\d+\s*units?\s*\))?$/i.test(v))return 'Multifamily home';
     if(/^town\s*(?:house|home)$/i.test(v))return 'Townhouse';
     if(/^condo(?:minium)?$/i.test(v))return 'Condo';
     if(/^(?:manufactured\s*(?:home|housing|on land)|mobile\s*\/\s*manufactured(?:\s+home)?|manufactured\s*\/\s*mobile(?:\s+home)?)$/i.test(v))return 'Manufactured home';
@@ -475,11 +491,67 @@
     if(statuses.some(s=>s==='Checking'||s==='Queued'))return {label:'Checking property type…',warning:''};
     return {label:'Unavailable · Property type unverified',warning:''};
   }
+  function addressDifferences(expected,actual){
+    const parts=value=>{
+      const text=clean(value),code=[...text.matchAll(/\b(?:[A-Z]\d[A-Z]\s?\d[A-Z]\d|\d{5}(?:-\d{4})?)\b/gi)].at(-1)?.[0]||'';
+      const chunks=text.split(',');const street=clean(chunks.shift());
+      const locality=clean(chunks.join(' ').replace(code,'').replace(/\b(?:USA|United States|Canada)\b/gi,''));
+      const region=locality.match(/\b[A-Z]{2}\s*$/)?.[0]?.trim()||'';
+      return {street,city:clean(region?locality.slice(0,-region.length):locality),region,zip:code};
+    };
+    if(!listingIdentity(expected)||!listingIdentity(actual))return [];
+    const a=parts(expected),b=parts(actual),out=[];
+    for(const [key,label] of [['street','Street / unit'],['city','Town / city'],['region','State / province'],['zip','ZIP / postal code']]){
+      if((key==='zip'?postal(a[key])!==postal(b[key]):normAddress(a[key])!==normAddress(b[key])))out.push({label,lead:a[key]||'Not shown',listing:b[key]||'Not shown'});
+    }
+    return out;
+  }
+  function saveListingMismatch(expected,actual,url){
+    const differences=addressDifferences(expected,actual),source=listingSource(url);if(!source||!differences.length)return;
+    const key='sixx-property-address-differences-v1',old=savedValue(key,[]),now=Date.now();
+    saveValue(key,[{expected,actual,url,source,differences,readAt:now},...(Array.isArray(old)?old.filter(r=>r&&now-r.readAt<900000&&!(r.expected===expected&&r.source===source)):[])].slice(0,30));
+  }
   function listingAddressMismatch(expected,actual){
     const wanted=listingIdentity(expected),found=listingIdentity(actual);
     return !!wanted&&!!found&&wanted!==found;
   }
   // Made by Montana. History extraction adapted from our Not Home Guard.
+  function yellowNoteFlags(notes){
+    // Saved Confirmation Wiki: Confirming Appts > Lead Time; Taking Chances on Leads/Red Flags;
+    // Types of Appts > Online Scheduled Appointments; Hatch Leads. Review prompts, not eligibility decisions.
+    // Under-5 age is a user-requested review flag, not a wiki-backed automatic rejection.
+    const rules=[
+      ['Mobile/manufactured home', /\b(?:mobile\s*home|manufactured\s*(?:home|housing)|trailer\s*home)\b/i],
+      ['Under 5 years old', /\b(?:(?:under|less than|younger than)\s*(?:five|5)\s*(?:years?|yrs?)|(?<![\d.])(?:[0-4](?:\.\d+)?|zero|one|two|three|four)\s*[- ]?\s*(?:years?|yrs?|y\/?o)\s*(?:old)?\b)/i],
+      ['Insurance', /\binsurance\b/i],
+      ['Broken/damaged', /\b(?:broken|breakage|cracked|shattered|smashed|damaged|damage|rotting|rotted|rot|leaking|leaks?|won['’]?t\s+(?:open|close)|does(?:n['’]?t| not)\s+(?:open|close))\b/i],
+      ['Repair/service request', /\b(?:needs?\s+(?:a\s+)?(?:repair|fix|service)|repairs?|repairing|glass[- ]only|glass replacement|replace\s+(?:only\s+)?(?:the\s+)?(?:glass|hardware|crank|lock)|fix\s+(?:the\s+)?(?:window|door|glass|lock|hardware))\b/i],
+      ['Fire/storm damage · Review lead time', /\b(?:(?:house|home|building)\s+fire|fire\s+damage|storm\s+damage|hurricane|flood(?:ed|ing|\s+damage)?|(?:home|house)\s+(?:burned|burnt)|hail\s+damage)\b/i],
+      ['Moving/for sale · Review lead time', /\b(?:moving|for sale|selling\s+(?:the\s+)?(?:home|house|property)|flipping\s+(?:a\s+|the\s+)?(?:home|house|property))\b/i],
+      ['Urgent timeline · Review lead time', /\b(?:asap|urgent|immediate(?:ly)?|(?:need|want|done|install\w*|replace\w*)[^.;!?]{0,35}\b(?:next week|this week|within\s+\d+\s+(?:days?|weeks?)|in\s+(?:one|two|\d+)\s+(?:days?|weeks?)))\b/i],
+      ['Construction/renovation', /\b(?:construction|renovat(?:ion|ions|ing|e)|remodel(?:ing|ling)?)\b/i],
+      ['Sunroom/porch', /\b(?:sun\s?room|porch)\b/i],
+      ['Rental/commercial property', /\b(?:rental|tenant|commercial\s*(?:property|building)?|rented)\b/i],
+      ['Ownership needs review', /\b(?:not\s+(?:the\s+)?(?:owner|homeowner)|(?:property\s*owner|home\s*owner|owns?\s+(?:the\s+)?property)\s*[:?=\-]?\s*no\b|(?:wife|husband|parents?|mother|father)\s+owns?)\b/i],
+      ['Historic/Class A', /\b(?:historic(?:al)?|class\s*a)\b/i],
+      ['Condo/townhouse · Review requirements', /\b(?:condo(?:minium)?|town\s*(?:house|home))\b/i]
+    ];
+    const fragments=String(notes||'').replace(/Previous Interactions:[\s\S]*?-{5,}/gi,'').split(/(?:[\n;!?]+|\.\s+)/).map(clean).filter(Boolean);
+    return rules.flatMap(([label,pattern])=>{
+      const evidence=fragments.filter(text=>{
+        if(label==='Repair/service request'&&/\b(?:do not|don['’]?t|cannot|can['’]?t|no)\s+(?:offer\s+)?(?:fix|service|repairs?)|\bfull\s+replacement\s+only/i.test(text)&&! /\b(?:needs?|wants?|requests?|looking for)\s+(?:a\s+)?(?:repairs?|service|fix)/i.test(text))return false;
+        if(label==='Historic/Class A'&&/\bclass\s*a\s*(?:[-:–]\s*)?(?:ok(?:ay)?|cleared|approved)\b/i.test(text)&&!/\bhistoric(?:al)?\b/i.test(text))return false;
+        const positive=text.replace(/\b(?:not|no|non)\s*[-:]?\s*(?:a\s+)?(?:mobile\s*home|manufactured\s*(?:home|housing)|insurance(?:\s+claim)?|broken|damage[d]?|cracks?|leaks?|rot|under\s*5\s*years?(?:\s*old)?)\b/gi,'');
+        // Ignore explicitly negated matches, but "not the owner" is itself a concern.
+        const matches=[...positive.matchAll(new RegExp(pattern.source,'gi'))];
+        return matches.some(match=>label==='Ownership needs review'||!/(?:\bno|\bnot|\bwithout)\s+(?:(?:a|any|an|longer)\s+)?$/.test(positive.slice(Math.max(0,match.index-24),match.index).toLowerCase()));
+      });
+      return evidence.length?[{label,evidence:[...new Set(evidence)].join(' · ')}]:[];
+    });
+  }
+  function companyInteractionSummary(notes){
+    return String(notes||'').match(/Previous Interactions:\s*([\s\S]*?)-{5,}/i)?.[1]?.trim().slice(0,6000)||'';
+  }
   function historyResults(rows){
     const unique=rows.filter((r,i,all)=>all.findIndex(o=>o.dateText===r.dateText&&o.history===r.history&&o.doneBy===r.doneBy)===i);
     return {loadedCount:unique.length,rows:unique.filter(r=>/^(?:not\s+home|no\s+demo|demo\s+no\s+sale|dns)$/i.test(clean(r.history))),notHomes:unique.filter(r=>/^not\s+home$/i.test(clean(r.history))),noDemos:unique.filter(r=>/^no\s+demo$/i.test(clean(r.history))),demoNoSales:unique.filter(r=>/^(?:demo\s+no\s+sale|dns)$/i.test(clean(r.history)))};
@@ -510,23 +582,25 @@
   function refreshHistory(){
     if(!panel||!lead)return;
     const box=panel.querySelector('#spa-history');if(!box)return;
-    const result=readAppointmentHistory(),fingerprint=JSON.stringify([lead.id,result]);
-    setHistoryAlarm(result.rows.length?JSON.stringify([lead.id,result.rows]):'');
+    const companySummary=companyInteractionSummary(lead.yellowNotes);
+    const result=readAppointmentHistory(),noteFlags=yellowNoteFlags(lead.yellowNotes),fingerprint=JSON.stringify([lead.id,result,noteFlags,companySummary]);
+    setHistoryAlarm(result.rows.length||noteFlags.length?JSON.stringify([lead.id,result.rows,noteFlags]):'');
     if(box.dataset.history===fingerprint)return;box.dataset.history=fingerprint;
-    const total=result.rows.length;
+    const total=result.rows.length+noteFlags.length;
     let bubble=panel.querySelector('#spa-history-bubble');if(!bubble){bubble=document.createElement('button');bubble.id='spa-history-bubble';bubble.type='button';panel.querySelector('.spa-heading').append(bubble);}
     bubble.hidden=!total;bubble.textContent='History review · '+total;bubble.setAttribute('aria-label',total+' appointment result flags. Open history review');
     bubble.onclick=()=>{if(panel.dataset.mini==='true')panel.querySelector('[data-action=mini]').click();const section=panel.querySelector('#spa-history')?.closest('details');if(section)section.open=true;panel.querySelector('#spa-history')?.scrollIntoView({block:'nearest'});};
     let urgent=panel.querySelector('#spa-history-priority');
     if(!urgent){urgent=document.createElement('div');urgent.id='spa-history-priority';panel.prepend(urgent);}
     urgent.hidden=!total;panel.dataset.historyAlert=String(!!total);
-    renderHistoryPings(urgent,result.rows,bubble);
+    renderHistoryPings(urgent,result.rows,bubble,noteFlags);
     applySectionOrder();
     const summary=result.loadedCount?`${result.notHomes.length} Not Home · ${result.noDemos.length} No Demo · ${result.demoNoSales.length} Demo No Sale`:'History unavailable or no readable rows. Review the original history; this is not clearance.';
     box.innerHTML='<p><strong>'+esc(summary)+'</strong></p><details><summary>Results &amp; guidance</summary><div class="spa-history-scroll" role="region" aria-label="History issues and guidance" tabindex="0">'+
+      noteFlags.map(f=>'<p class="status"><strong>'+esc('Red flag · Yellow box notes: '+f.label)+'</strong><br>'+esc(f.evidence)+'</p>').join('')+
       historyGuidance(result).map(text=>'<p class="status">'+esc(text)+'</p>').join('')+
       (result.rows.length?'<small>Read directly from this lead. Dates are history-entry dates; full result notes remain in the original lead history.</small>'+result.rows.map(r=>'<p class="status"><strong>'+esc(r.history)+'</strong><br>'+esc(r.dateText)+'<br><small>'+esc(r.doneBy)+'</small></p>').join(''):result.loadedCount?'<p>No matching outcomes in the readable history. This is not confirmation clearance.</p>':'<p>Waiting for readable history on the lead.</p>')+
-      '</div></details><details><summary>Guidance sources</summary><small>Based on the saved company guidance reviewed September 8, 2026 and your Not Home tool. Open the current guides if instructions have changed; unresolved cases need leader review.</small><div class="row"><a href="https://confirmdailycalender.netlify.app/not-home-guide" target="_blank" rel="noopener noreferrer">Not Home confirmation guide</a><a href="https://confirmdailycalender.netlify.app/not-home-reply-guide" target="_blank" rel="noopener noreferrer">Not Home reply guide</a></div></details><button type="button" data-open-history>Open Appointment History tool (optional)</button>';
+      '</div></details>'+(companySummary?'<details><summary>Company interaction summary</summary><small>Read from yellow-box notes; may be stale. Original result records take priority.</small><pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:inherit">'+esc(companySummary)+'</pre></details>':'')+'<details><summary>Guidance sources</summary><small>Based on the saved company guidance reviewed September 8, 2026 and your Not Home tool. Open the current guides if instructions have changed; unresolved cases need leader review.</small><div class="row"><a href="https://confirmdailycalender.netlify.app/not-home-guide" target="_blank" rel="noopener noreferrer">Not Home confirmation guide</a><a href="https://confirmdailycalender.netlify.app/not-home-reply-guide" target="_blank" rel="noopener noreferrer">Not Home reply guide</a></div></details><button type="button" data-open-history>Open Appointment History tool (optional)</button>';
     box.onclick=e=>{if(e.target.closest?.('[data-open-history]'))openOriginalHistory();};
   }
   function headerSummary(current,distance) {
@@ -564,16 +638,18 @@
   let panel,identity='',generation=0,controller,lead,windowSync=false,saveTimer,scanTimer;
   const distances=new Map();
   const HISTORY_SOUND_KEY='sixx-property-history-sound-v1';
-  function renderHistoryPings(urgent,rows,bubble){
+  function renderHistoryPings(urgent,rows,bubble,noteFlags=[]){
     const counts=historyResults(rows);
     const labels=[counts.notHomes.length?'Not Home ×'+counts.notHomes.length:'',counts.noDemos.length?'No Demo ×'+counts.noDemos.length:'',counts.demoNoSales.length?'Demo No Sale ×'+counts.demoNoSales.length:''].filter(Boolean);
-    urgent.innerHTML=labels.length?'<button type="button" class="spa-alert-strip" aria-label="Appointment history warnings: '+esc(labels.join(', '))+'. Open dates and guidance" title="Open history dates and guidance">'+labels.map(label=>'<strong>'+esc(label)+'</strong>').join('<span aria-hidden="true">·</span>')+'</button>':'';
+    if(noteFlags.length)labels.push('Notes to review ×'+noteFlags.length);
+    urgent.title=noteFlags.map(f=>f.label+': '+f.evidence).join('\n');
+    urgent.innerHTML=labels.length?'<button type="button" class="spa-alert-strip" aria-label="Appointment history warnings: '+esc(labels.join(', '))+'. Open dates and guidance" title="Open history dates and guidance">'+labels.map(label=>'<strong class="spa-alert-chip">'+esc(label)+'</strong>').join('')+'</button>':'';
     urgent.hidden=!labels.length;
     urgent.onclick=()=>{bubble?.onclick?.();const details=panel?.querySelector('#spa-history details');if(details)details.open=true;};
   }
   let historyAlarmKey='',historyAcknowledged='',historySoundTimer=null,historyAudio=null,historyTone=null;
   function historySoundEnabled(){return savedValue(HISTORY_SOUND_KEY,false)===true;}
-  function historySoundAllowed(){return !!historyAlarmKey&&historyAlarmKey!==historyAcknowledged&&historySoundEnabled()&&!document.hidden&&document.hasFocus();}
+  function historySoundAllowed(){return !document.getElementById?.('ep-nh-guard')&&!!historyAlarmKey&&historyAlarmKey!==historyAcknowledged&&historySoundEnabled()&&!document.hidden&&document.hasFocus();}
   function stopHistorySound(){
     if(historySoundTimer!==null){clearInterval(historySoundTimer);historySoundTimer=null;}
     if(historyTone){try{historyTone.stop();}catch{}historyTone=null;}
@@ -635,13 +711,13 @@
     const nameText=cleanLeadName(first&&last?first+' '+last:name);
     return {id,name:nameText,nameParts:homeownerParts(nameText,first,last),consultant,consultantSource:summaryConsultant?'lead summary':'selected calendar appointment',lastName:cleanLeadName(last)||nameText.split(/\s+/).at(-1)||'',street,cityLine,zip,rawRegion:region,region:effectiveRegion(region),territory:leadTerritory(id,effectiveRegion(region)),
       phones:['.homephonelabel','.cellphonelabel','.workphonelabel'].map(s=>phone(read([s]))).filter(Boolean),
-      type:dwelling||read(['input[name="PropertyType"]','.lead-attribute.property-type'])||assessmentPropertyType(notes),condoHint:condoSignal(notes),...physicalAddress(street,cityLine,notes)};
+      yellowNotes:notes,type:dwelling||read(['input[name="PropertyType"]','.lead-attribute.property-type'])||assessmentPropertyType(notes),condoHint:condoSignal(notes),...physicalAddress(street,cityLine,notes)};
   }
   function styles() {
     if(document.getElementById(ID+'-style'))return;
     const style=document.createElement('style');style.id=ID+'-style';style.textContent=`
     #${ID} header .spa-heading{flex:1;min-width:0}#${ID} header small{display:block;font-size:11px;font-weight:400}#${ID} .spa-stop{display:block;color:#ff5555;font-weight:700;animation:spa-warning 2.4s ease-in-out infinite}#${ID}[data-over=true] header{border-bottom:2px solid #ff5555}@keyframes spa-warning{50%{opacity:.5}}@media(prefers-reduced-motion:reduce){#${ID} .spa-stop{animation:none}}
-    #${ID}{position:fixed;right:16px;top:88px;width:320px;height:480px;min-width:245px;min-height:150px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);resize:both;overflow:hidden;display:flex;flex-direction:column;z-index:999994;background:#282a36;color:#f8f8f2;border:1px solid #6272a4;border-radius:11px;box-shadow:0 12px 30px #0005;font:12px/1.45 'Segoe UI',sans-serif}
+    #${ID}{position:fixed;right:16px;top:88px;width:520px;height:440px;min-width:245px;min-height:150px;max-width:calc(100vw - 12px);max-height:calc(100vh - 12px);resize:both;overflow:hidden;display:flex;flex-direction:column;z-index:999994;background:#282a36;color:#f8f8f2;border:1px solid #6272a4;border-radius:11px;box-shadow:0 12px 30px #0005;font:12px/1.45 'Segoe UI',sans-serif}
     #${ID} *{box-sizing:border-box}#${ID} header{display:flex;align-items:center;gap:8px;padding:10px;background:#21222c;cursor:move;touch-action:none;user-select:none}#${ID} header strong{flex:1;color:#bd93f9}#${ID} main{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px;scrollbar-color:#6272a4 #21222c}#${ID} section{margin-bottom:12px}#${ID} label{display:block;margin:6px 0;color:#c7c9d3}#${ID} input,#${ID} textarea,#${ID} select{width:100%;background:#21222c;color:#f8f8f2;border:1px solid #55596e;border-radius:5px;padding:6px;font:inherit}#${ID} textarea{resize:vertical;min-height:52px}#${ID} button,#${ID} a{background:#343746;color:#f8f8f2;border:1px solid #62667e;border-radius:6px;padding:5px 8px;cursor:pointer;font:inherit;text-decoration:none}#${ID} .row{display:flex;gap:6px;margin-top:7px}#${ID} .row>*{flex:1;min-width:0}#${ID} p{margin:5px 0}#${ID} small{color:#c7c9d3}#${ID} .status{padding:7px;border-left:3px solid #ffb86c;background:#21222c;border-radius:4px}#${ID} [data-tone=red]{border-color:#ff5555}#${ID} [data-tone=green]{border-color:#50fa7b}#${ID} details{margin-top:10px}#${ID} summary{cursor:pointer;color:#bd93f9}#${ID} footer{padding:7px 10px;background:#21222c;color:#c7c9d3}#${ID}[data-mini=true]{min-height:0;resize:both}#${ID}[data-mini=true] main,#${ID}[data-mini=true] footer{display:none}
     #${ID}{border-color:#767096;border-radius:16px;background:#242432;min-width:min(245px,calc(100vw - 12px));font-size:13px}
     #${ID} header{position:relative;flex-shrink:0;isolation:isolate;min-height:60px;background:linear-gradient(125deg,#35304a,#242432);padding:12px;overflow:hidden}
@@ -872,6 +948,7 @@
     #${ID} #spa-compact .spa-source-link:hover{color:var(--spa-accent);background:transparent}
     #${ID} #spa-compact .spa-source-link:focus-visible{outline:2px solid var(--spa-accent);outline-offset:2px}
     #${ID} #spa-version{min-height:20px}
+    #${ID} #spa-listing-differences{background:#fff3bf;color:#493500;border:1px solid #c69b24;border-radius:8px;padding:8px;margin-top:6px;font-size:12px;max-height:180px;overflow:auto} #${ID} #spa-listing-differences[hidden]{display:none} #${ID} #spa-listing-differences small{display:block;color:inherit;margin-top:4px} #${ID} #spa-listing-differences a{color:#604000}
     #${ID} #spa-history-priority{flex:none;width:100%;border:0;border-left:4px solid #ff637d;border-radius:0;padding:10px;text-align:left;background:#451924;color:#fff;font:700 12px/1.4 Arial,sans-serif;cursor:pointer;white-space:normal}
     #${ID} #spa-history-priority{max-height:40%;overflow-y:auto;padding:4px 8px;background:var(--spa-surface,#21222c)}
     #${ID} .spa-alert-strip{margin:0}#${ID} .spa-alert-strip>summary{padding:5px 0;font-size:11px;color:var(--spa-text);line-height:1.4}
@@ -926,6 +1003,28 @@
     #${ID}:not([data-mini=true]) #spa-retry-checks{grid-column:4;grid-row:2;justify-self:end}
     #${ID}:not([data-mini=true]) #spa-title{grid-column:1 / 4}
     #${ID}[data-mini=true] #spa-retry-checks{display:none}
+    /* Compact company-style status cards, retaining the selected theme and artwork. */
+    #${ID}:not([data-mini=true]):not([data-bubble=true]) main>section{padding:0;margin-bottom:7px;border-radius:9px}
+    #${ID} .spa-section{margin-top:0}
+    #${ID} .spa-section>summary{padding:9px 10px;min-height:38px}
+    #${ID} .spa-section-preview{display:block;color:var(--spa-text);font-size:12px;font-weight:400;line-height:1.4;margin-top:3px;overflow-wrap:anywhere}
+    #${ID} details[open]>.spa-section-preview,#${ID} details[open]>summary .spa-section-preview{display:none}
+    #${ID} .spa-section-body .status{padding:6px 8px;margin:4px 0;border-radius:5px}
+    #${ID} #spa-history-priority{padding:5px 8px;border-left:3px solid var(--spa-danger,#ff637d)}
+    #${ID} #spa-history-priority .spa-alert-strip{gap:5px;padding:2px 0}
+    #${ID} .spa-alert-chip{border:1px solid var(--spa-danger,#ff637d);border-radius:6px;padding:3px 6px;font-size:12px;line-height:1.35;color:var(--spa-text);background:var(--spa-surface);overflow-wrap:anywhere}
+    #${ID}[data-mini=true] .spa-alert-chip{padding:2px 4px;font-size:11px}
+    #${ID} #spa-history>p:first-child{font-size:12px;margin:0 0 5px}
+    #${ID} #spa-history .spa-history-scroll .status{border-left-width:2px}
+    #${ID} #spa-sound-bar{border-top:1px solid var(--spa-border);flex-shrink:0}
+    #${ID} .spa-forms-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+    #${ID} .spa-forms-grid button{white-space:normal;overflow-wrap:anywhere}
+    #${ID} #spa-calendar-alert{flex:none;margin:0;padding:6px 10px;border:0;border-left:3px solid var(--spa-danger);border-radius:0;color:var(--spa-text);background:var(--spa-surface);text-align:left}
+    #${ID} #spa-calendar-alert:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--spa-danger);margin-right:6px;animation:spa-notification-dot 2s infinite}
+    #${ID} #spa-calendar-alert[hidden],#${ID}[data-bubble=true] #spa-calendar-alert{display:none}
+    #${ID}[data-motion=steady] #spa-calendar-alert:before{animation:none}
+    @media(prefers-reduced-motion:reduce){#${ID} #spa-calendar-alert:before{animation:none}}
+    @container (min-width:450px){#${ID}:not([data-mini=true]) main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:max-content;gap:7px;align-content:start;align-items:start}#${ID} main>section{margin:0!important}#${ID} main>section:has(details.spa-section[open]){grid-column:1 / -1}}
     @container (max-width:360px){
       #${ID} main,#${ID} .spa-section-body{padding:7px}
       #${ID} .row{flex-direction:column}
@@ -969,7 +1068,7 @@
     panel.style.left=Math.max(6,Math.min(r.left,innerWidth-r.width-6))+'px';panel.style.top=Math.max(6,Math.min(r.top,innerHeight-r.height-6))+'px';panel.style.right='auto';
   }
   function save(){if(windowSync||(typeof document!=='undefined'&&document.hidden)||innerWidth<160||innerHeight<120)return;const r=panel.getBoundingClientRect();if(r.width<56||r.height<56)return;const minimized=panel.dataset.mini==='true';try{localStorage.setItem(KEY,JSON.stringify({left:r.left,top:r.top,width:minimized?Number(panel.dataset.w):r.width,height:minimized?Number(panel.dataset.h):r.height,compactWidth:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.width:Number(panel.dataset.cw)||210,compactHeight:panel.dataset.mini==='true'&&panel.dataset.bubble!=='true'?r.height:Number(panel.dataset.ch)||170,minimized,bubble:panel.dataset.bubble==='true'}));}catch{}}
-  function restore(){try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(!s)return;for(const k of ['left','top','width','height'])if(Number.isFinite(s[k]))panel.style[k]=s[k]+'px';panel.dataset.w=String(s.width||320);panel.dataset.h=String(s.height||480);const oldDefault=s.compactWidth===224&&s.compactHeight===220;panel.dataset.cw=String(oldDefault?210:s.compactWidth||210);panel.dataset.ch=String(oldDefault?170:s.compactHeight||170);panel.dataset.bubble=String(s.bubble===true);panel.dataset.mini=String(s.minimized===true||s.bubble===true);if(s.minimized===true&&!s.bubble){panel.style.width=panel.dataset.cw+'px';panel.style.height=panel.dataset.ch+'px';}panel.style.right='auto';miniLabel();clamp();}catch{}}
+  function restore(){try{const s=JSON.parse(localStorage.getItem(KEY)||'null');if(!s)return;if(s.width===320&&s.height===480){s.width=520;s.height=440;}for(const k of ['left','top','width','height'])if(Number.isFinite(s[k]))panel.style[k]=s[k]+'px';panel.dataset.w=String(s.width||320);panel.dataset.h=String(s.height||480);const oldDefault=s.compactWidth===224&&s.compactHeight===220;panel.dataset.cw=String(oldDefault?210:s.compactWidth||210);panel.dataset.ch=String(oldDefault?170:s.compactHeight||170);panel.dataset.bubble=String(s.bubble===true);panel.dataset.mini=String(s.minimized===true||s.bubble===true);if(s.minimized===true&&!s.bubble){panel.style.width=panel.dataset.cw+'px';panel.style.height=panel.dataset.ch+'px';}panel.style.right='auto';miniLabel();clamp();}catch{}}
   function setPanelMode(mode){
     const r=panel.getBoundingClientRect();if(panel.dataset.mini!=='true'){panel.dataset.w=String(r.width);panel.dataset.h=String(r.height);}else if(panel.dataset.bubble!=='true'){panel.dataset.cw=String(r.width);panel.dataset.ch=String(r.height);}
     panel.dataset.bubble=String(mode==='bubble');panel.dataset.mini=String(mode!=='full');
@@ -986,7 +1085,7 @@
     const fresh=records.filter(r=>Number.isFinite(r.readAt)&&now>=r.readAt&&now-r.readAt<LISTING_TTL);
     const types=[...new Set(fresh.map(r=>propertyLabel(r.type)))];
     if(warning||types.length>1)return {...base,label:'!',unit:'Type review',target:'spa-extracted',tone:'alert',unitReview:!!unitReview};
-    const labels={'Single family home':'Single family',Townhouse:'Townhouse',Condo:'Condo'};
+    const labels={'Single family home':'Single family',Townhouse:'Townhouse',Condo:'Condo','Multifamily home':'Multifamily',Duplex:'Duplex',Triplex:'Triplex',Apartment:'Apartment'};
     if(types.length!==1||!labels[types[0]])return base;
     return {...base,label:'✓',unit:labels[types[0]],target:'spa-extracted',tone:base.count?'alert':unitReview?'unit':'verified',unitReview:!!unitReview,verified:true};
   }
@@ -1027,8 +1126,11 @@
     const history=lead?readAppointmentHistory():{rows:[]};
     const mobile=!!lead&&(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));
     const unitReview=!!lead&&unitWarning(panel.querySelector('#spa-address')?.value||lead.address,lead.type,listingType,matchedListings.map(r=>r.type).join(' / '),lead.condoHint).show&&!unitAcknowledgments.has(unitReviewKey());
+    const noteFlags=lead?yellowNoteFlags(lead.yellowNotes):[];
     const state=propertyBubbleState(quickBubbleState(lead,history,lead?distances.get(distanceKey()):null,mobile),lead?matchedListings:[],lead?.propertyCheck?.warning,unitReview);
-    const guidance=lead?historyGuidance(history).join(' '):'';
+    if(noteFlags.length){state.count+=noteFlags.length;state.tone='alert';if(!state.verified&&state.label==='?'){state.label='!';state.unit='Notes review';}state.target='spa-history';}
+    const discrepancy=panel.querySelector('#spa-listing-differences');if(discrepancy&&!discrepancy.hidden){state.tone='alert';state.label='!';state.unit='Details differ';state.target='spa-extracted';}
+    const guidance=[lead?historyGuidance(history).join(' '):'',...noteFlags.map(f=>'Yellow box notes: '+f.label+' — '+f.evidence)].filter(Boolean).join(' · ');
     const compact=panel.querySelector('#spa-compact');
     if(compact){
       const flags=panel.querySelectorAll('.spa-section-flag:not([hidden])').length;
@@ -1086,6 +1188,8 @@
     if(manufacturedType(listingType))evidence.push('Manually compared type: '+listingType);
     for(const r of matchedListings)if(manufacturedType(r.type+' '+r.style))evidence.push(r.source+': '+r.type+(r.style?' / '+r.style:''));
     const items=workflowItems(history,evidence,distances.get(distanceKey()),distanceEligible(lead),lead.propertyCheck);
+    for(const flag of yellowNoteFlags(lead.yellowNotes))items.push({kind:'warning',title:'Yellow box notes: '+flag.label,text:'Review the note with the homeowner.',target:'spa-history',evidence:flag.evidence});
+    const discrepancy=panel.querySelector('#spa-listing-differences');if(discrepancy&&!discrepancy.hidden)items.push({kind:'warning',title:'Listing details differ',text:'Review the listed differences.',target:'spa-extracted',evidence:discrepancy.textContent});
     const mapCheck=addressChecks.get(clean(panel.querySelector('#spa-address')?.value));
     if(mapCheck&&mapCheck.status!=='matched'&&(mapCheck.status==='not-found'||!matchedListings.length))items.push({kind:mapCheck.status==='not-found'?'review':'unknown',title:mapCheck.status==='not-found'?'Address needs review':'Maps address not verified',text:mapCheck.label+'. This does not establish that the address is invalid.',target:'spa-extracted',evidence:mapCheck.label});
     const dupes=panel.querySelector('#spa-dupes');
@@ -1098,12 +1202,24 @@
     updateSectionFlags(items);
   }
   function updateSectionFlags(items){
-    const targets={distance:'spa-distance',history:'spa-history',property:'spa-extracted',preservation:'spa-preservation'};
+    const targets={distance:'spa-distance',history:'spa-history',property:'spa-extracted',preservation:'spa-preservation',forms:'spa-quick-forms'};
     for(const section of panel.querySelectorAll('details.spa-section')){
       const key=section.dataset.section,related=items.filter(i=>i.target===targets[key]);
       let count=related.length,tone=related.some(i=>i.kind==='warning')?'red':'amber';
       if(key==='duplicates'){const box=panel.querySelector('#spa-dupes');count=Number(box?.dataset.strongCount||0);tone='red';section.dataset.exactDuplicate=String(count>0);}
       const summary=section.querySelector(':scope > summary');if(!summary)continue;
+      const label=summary.querySelector('.spa-section-title');
+      if(label){
+        let preview=label.querySelector('.spa-section-preview');
+        if(!preview){preview=document.createElement('span');preview.className='spa-section-preview';label.append(preview);}
+        const box=panel.querySelector('#'+(targets[key]||'spa-dupes'));
+        const raw=clean(key==='preservation'?panel.querySelector('#spa-preservation-status')?.textContent:box?.querySelector('strong')?.textContent||box?.textContent);
+        const value=key==='duplicates'?(Number(box?.dataset.strongCount)>0?box.dataset.strongCount+' exact duplicate match(es)':box?.querySelector('a')?'Possible matches · Review':/Phone unavailable/i.test(raw)?'Phone missing · Match unverified':/No other candidates/i.test(raw)?'No candidates returned':/unavailable|failed/i.test(raw)?'Check unavailable · Retry':'Checking…'):key==='property'?(lead?.propertyCheck?.label||raw):raw;
+        const displayValue=key==='forms'?'10 forms · Prefill & review':value;
+        const short=displayValue.length>115?displayValue.slice(0,112)+'…':displayValue;
+        if(preview.textContent!==short)preview.textContent=short;
+        preview.title=value;
+      }
       section.dataset.attention=count?tone:'';
       let tag=summary.querySelector('.spa-section-flag');
       if(count){if(!tag){tag=document.createElement('span');tag.className='spa-section-flag';summary.append(tag);}const text=(tone==='red'?'! ':'Review ')+count;if(tag.textContent!==text)tag.textContent=text;tag.title='Open this section to review flagged or unverified information';}
@@ -1124,12 +1240,12 @@
   }
   function safeIssueReport(){
     // Deliberate allowlist: never copy lead text, IDs, URLs, names, addresses, or raw errors.
-    return ['Property Assistant v0.7.43','Mode: '+(panel.dataset.bubble==='true'?'bubble':panel.dataset.mini==='true'?'compact':'full'),'Theme: '+(Object.hasOwn(THEMES,panel.dataset.theme)?panel.dataset.theme:'unknown'),'Panel size: '+Math.round(panel.getBoundingClientRect().width)+' x '+Math.round(panel.getBoundingClientRect().height),'Lead loaded: '+!!lead,'Distance result present: '+!!(lead&&Number.isFinite(distances.get(distanceKey())?.km)),'Property sources with results: '+['Zillow','Redfin','Realtor.com'].filter(source=>matchedListings.some(r=>r.source===source)).join(', '),'Startup issue count: '+startupIssues.size,'Please describe what happened (do not include customer information).'].join('\n');
+    return ['Property Assistant v0.7.47','Mode: '+(panel.dataset.bubble==='true'?'bubble':panel.dataset.mini==='true'?'compact':'full'),'Theme: '+(Object.hasOwn(THEMES,panel.dataset.theme)?panel.dataset.theme:'unknown'),'Panel size: '+Math.round(panel.getBoundingClientRect().width)+' x '+Math.round(panel.getBoundingClientRect().height),'Lead loaded: '+!!lead,'Distance result present: '+!!(lead&&Number.isFinite(distances.get(distanceKey())?.km)),'Property sources with results: '+['Zillow','Redfin','Realtor.com'].filter(source=>matchedListings.some(r=>r.source===source)).join(', '),'Startup issue count: '+startupIssues.size,'Please describe what happened (do not include customer information).'].join('\n');
   }
   function miniLabel(){const b=panel.querySelector('[data-action=mini]');b.textContent=panel.dataset.mini==='true'?'+':'−';b.title=panel.dataset.mini==='true'?'Restore':'Minimize';b.setAttribute('aria-label',b.title);}
   async function copy(value){try{await navigator.clipboard.writeText(value);notice('Copied.');}catch{notice('Clipboard unavailable. Select the preview text and copy manually.');}}
   function notice(text){panel.querySelector('#spa-notice').textContent=text;}
-  function resetLayout(){panel.dataset.bubble='false';panel.dataset.mini='false';panel.dataset.w='320';panel.dataset.h='480';panel.dataset.cw='210';panel.dataset.ch='170';panel.style.width='320px';panel.style.height='480px';panel.style.left=Math.max(6,innerWidth-336)+'px';panel.style.top=Math.min(88,Math.max(6,innerHeight-492))+'px';miniLabel();clamp();save();notice('Layout reset. Your results are unchanged.');}
+  function resetLayout(){panel.dataset.bubble='false';panel.dataset.mini='false';panel.dataset.w='520';panel.dataset.h='440';panel.dataset.cw='210';panel.dataset.ch='170';panel.style.width='520px';panel.style.height='440px';panel.style.left=Math.max(6,innerWidth-536)+'px';panel.style.top=Math.min(88,Math.max(6,innerHeight-492))+'px';miniLabel();clamp();save();notice('Layout reset. Your results are unchanged.');}
   function refreshRoute(){
     if(!panel||!lead||!distanceEligible(lead))return;
     const box=panel.querySelector('#spa-distance');if(!box)return;
@@ -1155,7 +1271,7 @@
   });}
   function estimateJson(url){
     const headers={Accept:'application/json'};
-    if(url.startsWith('https://nominatim.openstreetmap.org/'))headers['User-Agent']='SixxPropertyAssistant/0.7.43 (+https://github.com/TheOfficialsixx/test)';
+    if(url.startsWith('https://nominatim.openstreetmap.org/'))headers['User-Agent']='SixxPropertyAssistant/0.7.47 (+https://github.com/TheOfficialsixx/test)';
     return boundedRequest({method:'GET',url,anonymous:true,timeout:15000,headers}).then(r=>{if(r.status<200||r.status>=300)throw Error('Distance service returned '+r.status);return JSON.parse(r.responseText);});
   }
   async function geocodeJson(url){
@@ -1363,7 +1479,8 @@
           if(!valid()){if(housingChecks.get(address)===state)housingChecks.delete(address);return;}
           if(listingSource(page.url)!==source)continue;
           result=housingFacts(page.doc,page.url,address);if(result)break;
-          mismatch=mismatch||listingAddressMismatch(address,page.doc.querySelector('h1')?.textContent||'');
+          const actual=page.doc.querySelector('h1')?.textContent||'';
+          saveListingMismatch(address,actual,page.url);mismatch=mismatch||listingAddressMismatch(address,actual);
         }
         if(!result)throw Error(mismatch?'Address mismatch: returned listings did not verify this address. Review manually.':'Listing links found, but address/property type could not be read. Review manually.');
         const old=savedValue(LISTINGS_KEY,[]);if(!saveValue(LISTINGS_KEY,[result,...(Array.isArray(old)?old.filter(r=>r&&!(r.identity===result.identity&&r.source===source)&&Date.now()-r.readAt<LISTING_TTL):[])].slice(0,30)))throw Error('Could not save listing result');
@@ -1422,6 +1539,21 @@
     const verified=sourceResults(savedValue(LISTINGS_KEY,[]),address,Date.now());
     return '<small>'+esc(Object.entries(state.statuses).map(([site,status])=>site+': '+(verified.some(s=>s.source===site&&s.result)?'Verified':status)).join(' · '))+'</small>';
   }
+  function renderListingDifferences(){
+    if(!panel||!lead)return;
+    const host=panel.querySelector('#spa-extracted');if(!host)return;
+    let box=panel.querySelector('#spa-listing-differences');
+    if(!box){box=document.createElement('div');box.id='spa-listing-differences';box.setAttribute('role','status');host.after(box);}
+    const address=clean(panel.querySelector('#spa-address')?.value||lead.address),now=Date.now(),stored=savedValue('sixx-property-address-differences-v1',[]);
+    const groups=(Array.isArray(stored)?stored:[]).filter(r=>r&&listingSource(r.url)===r.source&&r.expected===address&&now>=r.readAt&&now-r.readAt<900000&&!matchedListings.some(m=>m.source===r.source)).map(r=>({source:r.source,url:r.url,rows:addressDifferences(address,r.actual)})).filter(g=>g.rows.length);
+    for(const r of matchedListings){if(lead.type&&propertyLabel(lead.type).toLowerCase()!==propertyLabel(r.type).toLowerCase()&&typeComparison(lead.type,r.type).tone!=='green')groups.push({source:r.source,url:r.url,rows:[{label:'Property type',lead:lead.type,listing:propertyLabel(r.type)}]});}
+    box.hidden=!groups.length;
+    const signature=JSON.stringify([address,groups]);
+    if(groups.length&&box.dataset.signature!==signature){const section=box.closest('details');if(section)section.open=true;}
+    box.dataset.signature=signature;
+    box.innerHTML=groups.length?'<strong>Details differ · Review</strong>'+groups.map(g=>'<div><a href="'+esc(g.url)+'" target="_blank" rel="noopener noreferrer">'+esc(g.source)+'</a>'+g.rows.map(r=>'<small><b>'+esc(r.label)+'</b><br>Lead: '+esc(r.lead)+'<br>Listing: '+esc(r.listing)+'</small>').join('')+'</div>').join(''):'';
+    if(groups.length)box.title='Differences require review. A similar address is not a verified match. Condo and building-type labels may describe different aspects of a property.';
+  }
   function refreshListing(){
     if(!panel||!lead)return;
     const box=panel.querySelector('#spa-extracted');if(!box)return;
@@ -1438,7 +1570,7 @@
     const types=[...new Set(matchedListings.map(r=>propertyLabel(r.type)))],developments=[...new Set(matchedListings.map(r=>r.development).filter(Boolean))];
     box.innerHTML=`<div class="spa-property-result"><strong>${esc(conflict?'Property types differ · Review':types[0])}</strong> · <span class="spa-matched-sources">Verified by ${matchedListings.map(r=>`<a href="${esc(r.url)}" target="_blank" rel="noopener noreferrer" title="${esc(propertyLabel(r.type)+' · '+r.address+' · '+new Date(r.readAt).toLocaleTimeString())}">${esc(r.source)}</a>`).join(' · ')}</span></div>${conflict?`<small>${esc(matchedListings.map(r=>r.source+': '+propertyLabel(r.type)).join(' · '))}</small>`:''}${developments.length?`<details><summary>Development details</summary><p>${esc(developments.join(' · '))}</p></details>`:''}`;box.title=typeComparison(lead.type,types[0]).text;updateHeader();
   }
-  function updateHeader(){const retry=panel.querySelector('#spa-distance-retry');if(retry){retry.hidden=!distances.get(distanceKey())?.error;retry.style.display=retry.hidden?'none':'';}const facts=panel.querySelector('#spa-extracted');if(facts)facts.querySelector('.housing-status')?.remove();const s=headerSummary(lead,distances.get(distanceKey()));panel.querySelector('#spa-title').textContent=s.title;panel.querySelector('#spa-subtitle').textContent=s.detail;panel.dataset.over=String(s.over);const stop=panel.querySelector('#spa-stop');stop.hidden=!(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));stop.textContent=stop.hidden?'':"CAN'T DO WORK · Manufactured/mobile";stop.style.display=stop.hidden?'none':'block';
+  function updateHeader(){renderListingDifferences();const retry=panel.querySelector('#spa-distance-retry');if(retry){retry.hidden=!distances.get(distanceKey())?.error;retry.style.display=retry.hidden?'none':'';}const facts=panel.querySelector('#spa-extracted');if(facts)facts.querySelector('.housing-status')?.remove();const s=headerSummary(lead,distances.get(distanceKey()));panel.querySelector('#spa-title').textContent=s.title;panel.querySelector('#spa-subtitle').textContent=s.detail;panel.dataset.over=String(s.over);const stop=panel.querySelector('#spa-stop');stop.hidden=!(manufacturedType(lead.type)||manufacturedType(listingType)||matchedListings.some(r=>manufacturedType(r.type+' '+r.style)));stop.textContent=stop.hidden?'':"CAN'T DO WORK · Manufactured/mobile";stop.style.display=stop.hidden?'none':'block';
     let checkBadge=panel.querySelector('#spa-check-badge');if(!checkBadge){checkBadge=document.createElement('small');checkBadge.id='spa-check-badge';panel.querySelector('.spa-heading').append(checkBadge);}
     checkBadge.textContent=lead.propertyCheck?.warning||(!distanceEligible(lead)?lead.propertyCheck?.label:'')||'';checkBadge.hidden=!checkBadge.textContent;
     const warning=unitWarning(panel.querySelector('#spa-address')?.value||lead.address,lead.type,listingType,matchedListings.map(r=>r.type).join(' / '),lead.condoHint);
@@ -1448,7 +1580,7 @@
     const unitButton=panel.querySelector('#spa-unit-reviewed');if(unitButton){unitButton.hidden=!(warning.show||acknowledged);unitButton.textContent=acknowledged?'No unit applies · Undo':'Checked: no unit applies';}
   }
   // Made by Montana. Preserve creator credit when reviewing this interface.
-  function startPanel(){styles();panel=document.createElement('aside');panel.id=ID;panel.setAttribute('aria-label','Property Assistant test panel');panel.innerHTML='<header><div class="spa-heading"><small id="spa-version">TEST · v0.7.43</small><div id="spa-compact" aria-live="polite"></div><strong id="spa-title">Property Assistant · TEST</strong><small id="spa-subtitle"></small><span id="spa-stop" class="spa-stop" style="display:none"></span></div><button data-action="mini" aria-label="Minimize">−</button></header><main></main><footer><span id="spa-notice" role="status" aria-live="polite"></span><button id="spa-reset-layout" title="Restore default window position and size">Reset layout</button><small id="spa-credit" style="flex-basis:100%" title="Made by Montana. Authorized internal review and testing only. No reproduction, redistribution, republication, or removal of attribution without Montana’s prior written consent. Unofficial tool.">Made by Montana</small></footer>';document.body.append(panel);restore();panel.querySelector('#spa-reset-layout').onclick=resetLayout;
+  function startPanel(){styles();panel=document.createElement('aside');panel.id=ID;panel.setAttribute('aria-label','Property Assistant test panel');panel.innerHTML='<header><div class="spa-heading"><small id="spa-version">TEST · v0.7.47</small><div id="spa-compact" aria-live="polite"></div><strong id="spa-title">Property Assistant · TEST</strong><small id="spa-subtitle"></small><span id="spa-stop" class="spa-stop" style="display:none"></span></div><button data-action="mini" aria-label="Minimize">−</button></header><main></main><footer><span id="spa-notice" role="status" aria-live="polite"></span><button id="spa-reset-layout" title="Restore default window position and size">Reset layout</button><small id="spa-credit" style="flex-basis:100%" title="Made by Montana. Authorized internal review and testing only. No reproduction, redistribution, republication, or removal of attribution without Montana’s prior written consent. Unofficial tool.">Made by Montana</small></footer>';document.body.append(panel);restore();panel.querySelector('#spa-reset-layout').onclick=resetLayout;
     const unitBadge=document.createElement('small');unitBadge.id='spa-unit-badge';unitBadge.hidden=true;panel.querySelector('.spa-heading').append(unitBadge);
     const audioControls=document.createElement('div');audioControls.className='spa-audio-settings';audioControls.innerHTML='<button type="button" id="spa-history-sound">Enable sound</button><button type="button" id="spa-history-ack" hidden>Acknowledge</button><small id="spa-audio-status" role="status"></small>';panel.querySelector('footer').append(audioControls);
     panel.querySelector('#spa-audio-status').onclick=unlockHistorySound;
@@ -1493,6 +1625,14 @@
     }
     minimized.title='History warnings always remain visible. Each main section remembers whether you leave it open or closed.';
     settingsBody.append(appearance,minimized);
+    const companySettings=document.createElement('details');
+    companySettings.innerHTML='<summary>Automatic lead updates</summary><label><input type="checkbox" id="spa-company-updates"> Update interaction notes and contract-ready details</label><button type="button" id="spa-company-retry">Retry lead updates</button><button type="button" id="spa-company-undo">Restore yellow-box backup</button><small>Restoring notes pauses automatic lead updates. Saved name/address changes are not undone by this button.</small>';
+    settingsBody.append(companySettings);
+    const companyToggle=companySettings.querySelector('input');companyToggle.checked=savedValue('sixx-company-updates-enabled-v1',true)===true;
+    companyToggle.onchange=()=>{saveValue('sixx-company-updates-enabled-v1',companyToggle.checked);if(companyToggle.checked)document.dispatchEvent(new CustomEvent('sixx-recheck-company'));};
+    companySettings.querySelector('#spa-company-retry').onclick=()=>document.dispatchEvent(new CustomEvent('sixx-recheck-company'));
+    companySettings.querySelector('#spa-company-undo').onclick=()=>document.dispatchEvent(new CustomEvent('sixx-undo-company-notes'));
+    watchValue('sixx-company-updates-enabled-v1',()=>{companyToggle.checked=savedValue('sixx-company-updates-enabled-v1',true)===true;});
     const autoLabel=document.createElement('label'),autoToggle=document.createElement('input');autoToggle.id='spa-auto-tabs';autoToggle.type='checkbox';autoToggle.checked=savedValue(PROPERTY_TABS_KEY,true)===true;
     autoLabel.title='Finds and reads matching listings automatically, one background tab at a time. Closes only tabs opened by this tool.';
     autoToggle.onchange=()=>{if(!saveValue(PROPERTY_TABS_KEY,autoToggle.checked)){autoToggle.checked=savedValue(PROPERTY_TABS_KEY,true)===true;return;}if(autoToggle.checked&&lead){const address=clean(panel.querySelector('#spa-address')?.value);propertyFallbacks.delete(address);automaticHousing();}};
@@ -1515,7 +1655,7 @@
       button.append(colors,document.createTextNode(t.label));button.onclick=()=>{applyTheme(key);saveValue(THEME_KEY,key);};swatches.append(button);
     }
     themeLabel.after(favorite,gallery);
-    const guide=document.createElement('details'),guideTitle=document.createElement('summary'),guideText=document.createElement('p');guideTitle.textContent='Version & update help';guideText.textContent='TEST v0.7.43 · Made by Montana. Install the new test script, disable older Property Assistant copies, then refresh your lead tabs. Keep the separate historic tool if you use it. Check marks mean a matching property type was read, not permission to confirm. Red X: mobile/manufactured; amber: review needed. External checks can be unavailable. No company records are changed.';guide.append(guideTitle,guideText);settingsBody.append(guide);
+    const guide=document.createElement('details'),guideTitle=document.createElement('summary'),guideText=document.createElement('p');guideTitle.textContent='Version & update help';guideText.textContent='TEST v0.7.47 · Made by Montana. Install the new test script, disable older Property Assistant copies, then refresh your lead tabs. Keep the separate historic tool if you use it. Check marks mean a matching property type was read, not permission to confirm. Red X: mobile/manufactured; amber: review needed. External checks can be unavailable. Automatic contract-ready updates and yellow-box interaction summaries are enabled.';guide.append(guideTitle,guideText);settingsBody.append(guide);
     const snapLabel=document.createElement('label'),snapInput=document.createElement('input');snapInput.type='checkbox';snapInput.checked=savedValue('sixx-property-edge-snap-v1',false)===true;snapInput.onchange=()=>{if(!saveValue('sixx-property-edge-snap-v1',snapInput.checked))notice('Could not save edge snapping preference.');};snapLabel.append(snapInput,document.createTextNode(' Snap bubble near screen edges'));settingsBody.append(snapLabel);
     const report=document.createElement('button');report.textContent='Copy issue report';report.title='Copies tool diagnostics only. No homeowner information.';report.onclick=()=>copy(safeIssueReport());settingsBody.append(report);panel.querySelector('footer').prepend(settings);
     const soundBar=document.createElement('div');soundBar.id='spa-sound-bar';
@@ -1538,7 +1678,7 @@
     window.addEventListener('resize',()=>{clamp();save();});
   }
   const SECTION_ORDER_KEY='sixx-property-section-order-v1';
-  const DEFAULT_SECTION_ORDER=['distance','history','preservation','duplicates','property'];
+  const DEFAULT_SECTION_ORDER=['distance','history','preservation','duplicates','property','forms'];
   function normalizedSectionOrder(value){
     const order=Array.isArray(value)?[...new Set(value.filter(k=>DEFAULT_SECTION_ORDER.includes(k)))]:[];
     return [...order,...DEFAULT_SECTION_ORDER.filter(k=>!order.includes(k))];
@@ -1590,7 +1730,7 @@
     for(const observer of sectionSizeObservers)observer.disconnect();sectionSizeObservers=[];
     const savedHeights=savedValue(SECTION_HEIGHT_KEY,{});
     let preferences={};try{preferences=JSON.parse(localStorage.getItem('sixx-property-sections-v1')||'{}')||{};}catch{}
-    const definitions=[['distance','spa-distance'],['history','spa-history'],['preservation','spa-preservation'],['duplicates','spa-dupes'],['property','spa-extracted']];
+    const definitions=[['distance','spa-distance'],['history','spa-history'],['preservation','spa-preservation'],['duplicates','spa-dupes'],['property','spa-extracted'],['forms','spa-quick-forms']];
     for(const [key,id] of definitions){
       const section=main.querySelector('#'+id)?.closest('section');if(!section)continue;
       const title=section.querySelector(':scope > strong');if(!title)continue;
@@ -1622,8 +1762,1942 @@
     }
     applySectionOrder();
   }
+
+  const calendarStates=new Map();
+  let formsCalendarToolkit;
+  function toolkit(){return formsCalendarToolkit||(formsCalendarToolkit=createFormsCalendarToolkit());}
+  const QUICK_FORMS=[['Pull Up','showPullUpForm'],['OB Set','showOBForm'],['Cancel Save','showCancelSaveForm'],['Cancelled Lead','showCancelledLeadForm'],['Result Change','showApptResultChangeForm'],['Rep to Result','showRepToResultForm'],['Bad Lead','showBadLeadsForm'],['Glitch Lead','showGlitchLeadsForm'],['Appointment Credit','showApptCreditForm'],['Out of Territory','showOOTForm']];
+  function setupQuickForms(){
+    const host=panel?.querySelector('#spa-quick-forms');if(!host)return;
+    for(const [label,handler] of QUICK_FORMS){const button=document.createElement('button');button.type='button';button.textContent=label;button.title='Open and prefill for review. You submit the form.';button.onclick=()=>{button.dataset.leadId=String(lead?.id||'');toolkit().handlers[handler](button);};host.append(button);}
+  }
+  function paintCalendarState(){
+    if(!panel||!lead)return;
+    const state=calendarStates.get(String(lead.id));
+    const box=panel.querySelector('#spa-calendar-glitch');if(box){box.textContent=state?[state.text,state.sub].filter(Boolean).join(' · '):'Calendar check pending';box.dataset.tone=state?.kind==='glitch'?'red':'';}
+    let alert=panel.querySelector('#spa-calendar-alert');if(!alert){alert=document.createElement('button');alert.type='button';alert.id='spa-calendar-alert';panel.prepend(alert);}
+    alert.hidden=state?.kind!=='glitch';alert.textContent='Possible appointment glitch · Review';alert.title=box?.textContent||'';
+    alert.onclick=()=>{if(panel.dataset.mini==='true')panel.querySelector('[data-action=mini]')?.click();const section=box?.closest('details');if(section)section.open=true;box?.scrollIntoView({block:'nearest'});};
+  }
+  async function checkCalendarGlitch(){
+    if(!lead||!panel)return;const current={...lead};
+    if(document.querySelector('.ctk-fab,.ctk-popup')){calendarStates.set(String(current.id),{kind:'external',text:'Company toolkit is checking the calendar. Duplicate calendar scan paused.'});paintCalendarState();return;}
+    if(calendarStates.has(String(current.id))){paintCalendarState();return;}
+    calendarStates.set(String(current.id),{kind:'checking',text:'Checking appointment calendar…'});paintCalendarState();
+    const run=async()=>{if(lead?.id===current.id)await toolkit().check(toolkit().store(),String(current.id),current.name,'','full');};
+    try{
+      if(navigator.locks?.request)await navigator.locks.request('sixx-calendar-check',{ifAvailable:true},async lock=>{if(lock)await run();else calendarStates.set(String(current.id),{kind:'unknown',text:'Calendar check busy in another tab. Recheck shortly.'});});
+      else calendarStates.set(String(current.id),{kind:'unknown',text:'Calendar check unavailable: cannot coordinate browser tabs.'});
+    }catch{calendarStates.set(String(current.id),{kind:'error',text:'Calendar check unavailable. Recheck before relying on it.'});}
+    if(calendarStates.get(String(current.id))?.kind==='checking')calendarStates.set(String(current.id),{kind:'unknown',text:'Calendar coverage not verified. Recheck before relying on it.'});
+    paintCalendarState();
+  }
+  // BEGIN TOOLKIT FORMS AND CALENDAR
+  // ConfirmationMGR Confirmation Text Toolkit 10.9.5: selected non-messaging functions.
+  // Source: https://gist.github.com/ConfirmationMGR/5786d89dce6368214b2f665c246d6eae
+  // Original authorship retained. Integration by Montana; no SMS, promos, or webhook sending.
+  function createFormsCalendarToolkit(){
+
+function showToast(message){if(panel)notice(clean(message));}
+function ctkOp(){return {CODES:{Chattanooga:'792',Cincinnati:'576',Georgia:'930',Indianapolis:'867',Knoxville:'790','Long Island':'800',Nashville:'791','New Jersey':'535','San Francisco':'890','South Bend':'868',Toronto:'914',Westchester:'534'}};}
+function ctkDupSetState(st){if(st&&String(st.leadId)===String(lead?.id)){calendarStates.set(String(st.leadId),st);paintCalendarState();}}
+function ctkDupApply(){}
+const CTK_VER = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '10.9.5';
+
+const PULL_UP_FORM_URL     = 'https://forms.monday.com/forms/1f1451588a12b259fec1b62c46bb4819?r=use1';
+
+const ARC_FORM_URL = 'https://forms.monday.com/forms/49278cceb230f58458c2e58dd630fb90?r=use1';
+
+const CAL_FORM_URL = 'https://forms.monday.com/forms/a84486242555294d3554f55e7df7a511?r=use1';
+
+const CAL_TERRITORY_MAP = {
+    'Chattanooga':'Chattanooga','Cincinnati':'Cincinnati','Georgia':'Georgia',
+    'Indianapolis':'Indianapolis','Knoxville':'Knoxville','Long Island':'Long Island',
+    'Nashville':'Nashville','New Jersey':'New Jersey','San Francisco':'San Francisco',
+    'South Bend':'South Bend','Toronto':'GTA','Westchester':'Westchester'
+  };
+
+const CAL_APPT_TIMES = ['10:00 AM','10:30 AM','11:00 AM','2:00 PM','2:30 PM','3:00 PM','3:30 PM','6:30 PM','7:00 PM','7:30 PM'];
+
+const CS_FORM_URL = 'https://forms.monday.com/forms/4ebb9d22e9060fee95a80cb61225d2b6?r=use1';
+
+const OOT_FORM_URL = 'https://forms.monday.com/forms/47ff8dc5fad0a3e5d2e4d3c7e8c9e3c8?r=use1';
+
+const OOT_CITIES = 'Washago|Brampton|Oakville|Oshawa|York|Etobicoke|Glencoe|Markham|Maple|East York|Hamilton|North York|Toronto|Mississauga|Richmond Hill|Burlington|Stoney Creek|Bowmanville|Orono|Uxbridge|Woodbridge|Ashton|Orleans|Wasaga Beach|Renfrew|London|Trenton|Guelph|Millbrook|Pickering|Stouffville|Sutton West|Tiny|Stittsville|Schomberg|Nepean|Port Colborne|Kanata|Ajax|Georgetown|Thornhill|Ottawa|Unionville|Whitby|Batawa|Bolton|Barrie|Newmarket|Carlisle|Courtice|Cambridge|Niagara Falls|Fergus|Kitchener|Port Severn|Milton|Waterloo|Port Robinson|Mount Hope|Tillsonburg|Goodwood|Simcoe|Caledon East|Mono|Keswick|Sault Ste. Marie|St Catharines|Innerkip|St Thomas|Paisley|Brantford|Norwood|Midhurst|Ancaster|Limehouse|Trent Lakes|Orangeville|Acton|Stirling|Caledon|Tottenham|Markdale|Monkland|Innisfil|Grimsby|Mount Albert|Courtland|Collingwood|Beeton|Victoria Harbour|Rockwood|Bancroft|Rosseau|Ridgeway|Concord|Ayr|East Gwillimbury|Westport|Welland|Manotick|Winchester|Exeter|Finch|Dunrobin|Kemptville|Flesherton|Harrowsmith|Chesterville|Inkerman|Carp|South Mountain|Osgoode|Killaloe|Madoc|Athens|Aurora|Wendover|Merrickville|Erin|Coldwater|Hagersville|Rockton|Maxville|Richmond|Castleton|Sunderland|Perth|Carleton Place|Alton|Woodville|Kaladar|Almonte|Huntsville|Bond Head|Carrying Place|Petersburg|Martintown|Smiths Falls|Manilla|Elora|Kars|Arnprior|Gananoque|Rockland|Hammond|Gilmour|Lefroy|Claremont|Lions Head|North Gower|Casselman|Woodlawn|Lakefield|Torrance|Saint-Pascal-Baylon|Milford Bay|Pakenham|Drayton|Cornwall|Kingston|Breslau|Kearney|Campbellville|Bracebridge|Port Hope|Aylmer|Newcastle|Lindsay|Seagrave|Oakwood|Reaboro|Havelock|Gravenhurst|Glen Williams|Eden Mills|Clinton|McNab/Braeside|Greely|Pembroke|Seguin|Egbert|Cameron|Beaverton|Port Perry|Cayuga|Haliburton|Inglewood|Caledonia|Alfred|Omemee|Prescott|Morewood|Nestleton Station|Golden Lake|Coe Hill|Clayton|Elmira|Holstein|Tamworth|Waubaushene|Metcalfe|Navan|Cobourg|Oxford Mills|Russell|Brockville|Ennismore|Embrun|Erinsville|Peterborough|Ethel|Dundas|Selwyn|Keene|Boulter|Bailieboro|Fort Erie|Stevensville|Thorold|Bradford|Lansdowne|Newtonville|Fonthill|Marmora|Palgrave|Norland|Beamsville|Kleinburg|Amaranth|Baltimore|Fenwick|Vineland|Puslinch|St Anns|Hawkesbury|Branchton|Orillia|Holland Landing|Durham|Kinburn|Drumbo|Paris|Union|Lucan|Algonquin Highlands|Shelburne|Lambton Shores|Alma|Angus|Mallorytown|Indian River|Bobcaygeon|Spencerville|Harley|Ingleside|Arthur|Niagara on the Lake|St. Pauls|Nobleton|Marlbank|Bridgewater|Indianapolis|Graniteville|Parsippany|Farmingdale|Caldwell|Asbury Park|Fort Wayne|Redding|South Ozone Park|South Bend|Carmel|Jersey City|Knoxville|Dunlap|Noblesville|Madison|Hampton|Pittsview|Cicero|Valparaiso|Columbus|Hinesville|Franklin|Cleveland|Ooltewah|Abingdon|Dandridge|Whitwell|Scottsboro|East Orange|Eastchester|Baldwin Place|New Canaan|Wilton|Cortlandt Manor|Stamford|Brielle|Nashville|Brooklyn|Freeport|Smyrna|Mableton|Waynesboro|Winston|Dayton|New Providence|Scotch Plains|South Lebanon|Newport|Dobbs Ferry|Bedminster|Oakland|Highlands|Ft Mitchell|La Porte|Gray|Marietta|Lyons|Hartford City|South Salem|West Orange|Hackensack|Atlantic Highlands|Morristown|Decatur|Chattanooga|Syosset|Pelham|Augusta|Bayonne|Fairfield|Clarksville|Springfield Gardens|East Northport|Bellbrook|Kokomo|Geneva|Clifton|New City|Soddy Daisy|Leo|Lake Village|Boonton|Jackson|Red Bank|Martinsville|Columbia City|Norwalk|Elmwood Park|Metuchen|West Chester|West Babylon|Lebanon|Cedar Hill|Columbia|Staten Island 10303|Bronx|Wood Ridge|Hampton Bays|Huntington Station|Muncie|Franklin Lakes|Palisades Park|Sidney|Hempstead|Fremont|San Jose|Westwood|Cincinnati|Hauppauge|Marion|Lawrenceville|West Nyack|Belle Mead|Montrose|Patterson|Katonah|Hasbrouck Heights|Middletown|Hermitage|Cambria Heights|Granger|Monte Rio|Kennesaw|Moraga|Tappan|Wapakoneta|Loudon|Staten Island|New Hyde Park|Livermore|Flushing|Willow Beach|Vankleek Hill|Virgil|Phelpston|Leamington|Grand Bend|Windsor|Waterdown|Jasper|Sarnia|Smithville|Hanover|Belfountain|Ohsweken|Colborne|McDonalds Corners|Dunnville|Utterson|Fenelon Falls|Mount Forest|Vanier|Alliston|Gores Landing|St Agatha|Midland|Apsley|Plainfield|Bright|Cookstown|Selkirk|King City|Owen Sound|Hillsburgh|Stonecliffe|Pefferlaw|Sauble Beach|Baysville|Listowel|Southampton|Maberly|Coboconk|Parkhill|Baden|Leeds and the Thousand Islands|Cedar Springs|Meaford|Essex|Elmvale|Dorchester|Lasalle|Allenford|Shakespeare|Hillsdale|Bridgenorth|Picton|Clarksburg|Freelton|Prince Edward|McGregor|Oro-Medonte|Onterio|Little Britain|Jordan Station|Ridgetown|Karwatha Lakes|Kirkfield|Woodstock|Severn|Wainfleet|Vittoria|Jacksons Point|Odessa|Ramara|Brechin|Grand Valley|Belleville|Conostgo|South Woodslee|Belwood|Bath|Stayner|Cambellville|King|Lombardy|Quinte West|Binbrook|Millgrove|New Tecumseth|Dresden|Tec|Tecumseh|Vars|Marysville|Chatham|Blue Mountains|Dutton|Waterford|Whitchurch-Stouffville|Brighton|Cheltenham|New Hamburg|Lynden|Arden|Thornbury|Sherkston|Hannon|Westmeath|Stratford|Conn|Loretto|Pontypool|Churchill|Ste Anne de Prescott|Gilford|Carlsbad Springs|Wilberforce|Deseronto|Warkworth|Ballinafad|North Bay|Wellington|Ingersoll|Malton|Cavan|Plattsville|Oceanside|Hawthorne|Larchmont|Yonkers|Parlin|Dunellen|Piscataway|Sparta|Whitehouse Station|Brick|Irvington|Mendham|Iselin|Rockaway|Spring Valley|Somerset|Barnegat|Tinton Falls|Randolph|Loveland|Oak Ridge|Dover|Holladay|Murphy|Signal Mountain|Far Rockaway|Bethpage|Islip|Manhasset|Southold|Carle Place|Woodmere|Copiague|Massapequa Park|Yorktown|Mc Cordsville|Walnut Creek|Vallejo|San Ramon|Emeryville|Burlingame|Los Gatos|San Leandro|Mill Valley|San Carlos|Novato|San Mateo|Santa Rosa|Union City|Felton|Hayward|Newnan|Alpharetta|Savannah|Macon|Grayson|Gainesville|Calhoun|Ellijay|Vidalia|Atlanta|Oxford|Rome|Jesup|Auburn|Dallas|Lizella|Covington|Suwanee|Eufaula|Darien|Maywood|Toms River|Roselle|Greenport|Baypoint|Milpitas|Blairsville|Verona|Roosevelt|Sag Harbor|Hephzibah|Landing|Wakarusa|Hercules|Ridgefield|Hastings on Hudson|Pound Ridge|Neptune|Maplewood|Fairview|Edison|Teaneck|Little Falls|Rutherford|Monmouth Junction|Hammonton|Manahawkin|Hewitt|Englishtown|Wharton|Hamburg|Newark|Hillsborough|South Plainfield|Suffern|Amelia|Kettering|Maryville|Jamestown|Lenoir City|Kodak|Mount Pleasant|Mount Juliet|West Hempstead|Seaford|Kings Park|Howard Beach|Massapequa|Nesconset|Fishers|Fowler|Shelbyville|Williamsport|Bluffton|Warsaw|Elkhart|Scotts Valley|El Cerrito|Forestville|Sausalito|Brentwood|Castro Valley|Pacifica|Gilroy|Redwood City|Dacula|Duluth|Union Point|Ray City|Buford|Palmetto|Greensboro|Evans|Albany|Talking Rock|Cumming|McDonough|Holmdel|New Lebanon|Port Washington|East Norwich|Mount Sinai|Roswell|Deer Park|Basking Ridge|Lavallette|Greenville|Wilmington|Centerport|Wyandanch|Vincennes|Trafalgar|Avon|Cupertino|Lilburn|White Plains|Mount Vernon|Thornwood|Danbury|Haledon|Fair Lawn|Dumont|Hillburn|Pearl River|Hazlet|Milford|Morganville|Garfield|Long Branch|Bayville|Batavia|Morrow|Sardinia|Springfield|Washburn|Murfreesboro|Christiana|Pikeville|Great River|West Islip|Mastic|Locust Valley|Lake Grove|Selden|Monroe City|Michigan City|Suisun City|Bay Point|American Canyon|Berkeley|Tucker|Moultrie|Powder Springs|Flowery Branch|Lithonia|Lafayette|Marlboro|Congers|Westbury|Scarsdale|North Salem|Garrison|Hopatcong|Wayne|Livingston|Newton|Manchester Township|Miamisburg|Maineville|Chickamauga|Lindenhurst|Hollis|Patchogue|Saint James|Rosedale|Ronkonkoma|Wabash|Foster City|Petaluma|Alameda|Morgan Hill|Warner Robins|Douglasville|Ellenwood|Opelika|Lyndhurst|Monroe Township|Long Beach|Hoboken|New York|Urbana|Ringgold|Chatsworth|Bellmore|Versailles|Ocilla|Fort Mitchell|Goodlettsville|McMinnville|East Newark|East Brunswick|Port Jervis|Florence|White House|Hixson|Elmont|Bellport|Baldwin|Port Jefferson Station|La Fontaine|Antioch|Oakley|Washington|Rex|Pooler|Ocean Beach|Stone Mountain|Ramsey|Northvale|Erlanger|Lewisburg|Harrison|Commack|Bay Shore|Aptos|Stockbridge|Villa Rica|Blakely|Holtsville|Valhalla|Chappaqua|Brewster|Keyport|Keansburg|Paramus|Walton|Independence|Sweetwater|Vanleer|Floral Park|Danville|Goshen|Pleasanton|Santa Clara|Loganville|Eastman|Avondale Estates|Barnesville|Mount Kisco|Monsey|South Vienna|Monroe|Seymour|Greenfield|Flat Rock|Union Mills|Martinez|Dawson|Rabun Gap|Snellville|Forest Park|Riverside|Cranford|River Edge|Phillipsburg|Hightstown|Corryton|Harriman|Tullahoma|Amityville|Queens Village|Scipio|Arcadia|Van Wert|Mishawaka|Benicia|Discovery Bay|Santa Cruz|Peachtree Corners|Yatesville|Winder|Elberton|Bayside|Tybee Island|South Amboy|Saddle Brook|Montville|Allendale|Old Bridge|Northport|Rego Park|Napa|Belmont|Mountain View|Big Canoe|Conyers|Adel|Grantville|Americus|Clarks Hill|Smiths Station|North Augusta|Byron|Aiken|Baxley|Rockville Centre|Cedarhurst|New Rochelle|Hope|Levittown|Darlington|Eatonton|Rossville|Millbrae|Ledgewood|North Bergen|Stockton|Westmoreland|El Sobrante|Orinda|Twin City|Roberta|Roanoke|Rumson|Morris Plains|Highland Lakes|La Fayette|Sagaponack|East Islip|Jamaica|Oakland Gardens|Lawrence|Leesburg|Hogansville|Park Ridge|Middlebury|Lithia Springs|Jonesboro|Pittsburg|Lincoln|New Market|Cambellford|Utopia|Jarvis|Newington|Ashburn|Copetown|Campbellford|Wooler|Janetville|Chalk River|Clarence Creek|Caledon Village|Clifford|Petawawa|Blackstock|Alexandria|Morrisburg|West Lorne|Oil Springs|Caistor Centre|Port Dover|Maitland|Queensville|Tobermory|St Marys|St Jacobs|Melancthon|Crystal Beach|Priceville|Flinton|Georgina|Tory Hill|Tweed|Amherstburg|Kincardine|Chute a Blondeau|Sandford|Georgian Bluffs|East Garafraxa|Embro|Roslin|Wallaceburg|Oxford Station|Ilderton|South Bruce Peninsula|Bourget|River Drive Park|St Davids|Dunvegan|Limoges|Moose Creek|Sarsfield|Amherstview|Port Lambton|Rama|Canfield|Vaughan|Halton Hills|The Nation / La Nation|Cottam|Everett|St Williams|Blenheim|Corunna|Roseneath|Lanark|Bloomfield|Vernon|Mount Brydges|Palmer Rapids|Minden|Staffa|Iroquois|Tavistock|Langton|Strathroy|Straffordville|Mulmur|Sharon|Caesarea|Bognor|Selby|Glencairn|Belle Ewart|Terra Cotta|St George|Kendal|Not Listed'.split('|');
+
+const BAD_LEADS_FORM_URL = 'https://forms.monday.com/forms/a2f2810b2f9905ee55bc15d4f2e21314?r=use1';
+
+const GLITCH_LEADS_FORM_URL = 'https://forms.monday.com/forms/96083a36f03978205fe5b21c960ad26a?r=use1';
+
+const APPT_CREDIT_FORM_URL = 'https://forms.monday.com/forms/7d7cc56baa0e6d1c3719889473827a10?r=use1';
+
+const OB_FORM_URL = 'https://forms.monday.com/forms/52108e04f57489584a6dd4d28e3126dc?r=use1';
+
+const OB_TERRITORY_MAP = {
+    'Chattanooga':'Chattanooga, TN (792)', 'Cincinnati':'Cincinnati-Dayton OH (576)',
+    'Georgia':'Atlanta, GA (930)',         'Indianapolis':'Indianapolis, IN (867)',
+    'Knoxville':'Knoxville, TN (790)',     'Long Island':'Long Island, NY (800)',
+    'Nashville':'Nashville, TN (791)',     'New Jersey':'New Jersey-New York Metro (535)',
+    'San Francisco':'San Francisco, CA (890)', 'South Bend':'South Bend, IN (868)',
+    'Toronto':'Toronto, Ontario (914)',    'Westchester':'Westchester, NY (534)'
+  };
+
+function safeTrim(val){ try { return (val == null) ? '' : String(val).replace(/\u00a0/g,' ').trim(); } catch(e){ return ''; } }
+
+function safeQS(sel){ try { return document.querySelector(sel); } catch(e){ return null; } }
+
+function safeQSAll(sel){ try { return Array.from(document.querySelectorAll(sel)); } catch(e){ return []; } }
+
+function safeText(sel){ try { const el = document.querySelector(sel); return el ? safeTrim(el.textContent) : ''; } catch(e){ return ''; } }
+
+function safeVal(sel){ try { const el = document.querySelector(sel); return el ? safeTrim(el.value) : ''; } catch(e){ return ''; } }
+
+function collectMondayLead(){
+    try {
+      const base = collectLeadData();
+      const fullName = cleanPersonName(leadNameLink()?.textContent) || base.firstName || 'Enable+ Lead';
+
+      const bodyTxt = document.body?.innerText || '';
+      const lines = bodyTxt.split(/\r?\n/).map(s => s.trim());
+      const lineVal = (label) => {
+        const re = new RegExp('^' + label + '\\s*:?\\s*(.+)$', 'i');
+        for (const ln of lines){ const m = ln.match(re); if (m && m[1].trim()) return m[1].trim(); }
+        return '';
+      };
+
+      let phone  = lineVal('Cell');
+      let email  = lineVal('Email');
+      let source = lineVal('Source');
+
+      if(!email){ const m = bodyTxt.match(/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i); if(m) email = m[0]; }
+      if(!phone){ const m = bodyTxt.match(/\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}/); if(m) phone = m[0]; }
+
+      const address = [base.address, base.cityStateZip].filter(Boolean).join(', ');
+      const leadId  = currentLeadId() || safeText('#leadid, .lead-id') || '';
+      const link  = currentLeadLink();
+
+      const KNOWN_STORES = ['Chattanooga','Cincinnati','Georgia','Indianapolis','Knoxville','Long Island','Nashville','New Jersey','San Francisco','South Bend','Toronto','Westchester'];
+      const storeRaw = (safeText('#selectedstorename') + ' ' + (base.storeName || '')).replace(/\u00a0/g,' ');
+      const store = (KNOWN_STORES.find(k => storeRaw.toLowerCase().includes(k.toLowerCase())) || (base.storeName || '')).trim();
+
+      let agent = '';
+      {
+        const rawSel = safeText('#selectedstorename');
+        if (rawSel) {
+          let segs = rawSel.split(/[-|\u2013\u2014]/).map(x => x.trim()).filter(Boolean);
+          segs = segs.filter(x => !(store && x.toLowerCase().includes(store.toLowerCase())));
+          segs = segs.filter(x => !/^(rba|renewal|andersen|moore|holdings|central|enable)\b/i.test(x));
+          agent = segs.join(' ').replace(/\s+/g, ' ').trim();
+        }
+        if (!agent) {
+          const m = bodyTxt.match(/My name is\s*(@[A-Za-z]+)?\s*-?\s*([A-Za-z][A-Za-z.'\- ]+?)\s+calling/i);
+          if (m) { const p = (m[1] || '').trim(); const n = (m[2] || '').trim(); agent = (p ? p + ' ' : '') + n; }
+        }
+      }
+      agent = agent.trim();
+
+      const d = new Date();
+      const dateStr = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+
+      return { fullName, phone, email, source, address, leadId, link, store, agent, dateStr };
+    } catch(e) {
+      console.error('[CTK] collectMondayLead error:', e);
+      return { fullName:'', phone:'', email:'', source:'', address:'', leadId:'', link: currentLeadLink(), store:'', agent:'', dateStr:'' };
+    }
+  }
+
+function collectOBData(){
+    try {
+      const base = collectLeadData();
+      const bodyTxt = document.body?.innerText || '';
+      let hoLast = '';
+      const fullNm = safeTrim(leadNameLink()?.textContent);
+      if (fullNm){
+        const parts = cleanPersonName(fullNm).split(' ').filter(Boolean);
+        hoLast = parts.length > 1 ? parts[parts.length-1] : parts[0];
+      }
+      if (!hoLast && base.firstName) hoLast = base.firstName;
+
+      const KNOWN = Object.keys(OB_TERRITORY_MAP);
+      const storeRaw = (safeText('#selectedstorename') + ' ' + (base.storeName || '')).replace(/\u00a0/g,' ');
+      const storeLong = KNOWN.find(k => storeRaw.toLowerCase().includes(k.toLowerCase())) || '';
+      const territory = OB_TERRITORY_MAP[storeLong] || '';
+
+      let agent = '';
+      {
+        const rawSel = safeText('#selectedstorename');
+        if (rawSel){
+          let segs = rawSel.split(/[-|\u2013\u2014]/).map(x=>x.trim()).filter(Boolean);
+          segs = segs.filter(x => !(storeLong && x.toLowerCase().includes(storeLong.toLowerCase())));
+          segs = segs.filter(x => !/^(rba|renewal|andersen|moore|holdings|central|enable)\b/i.test(x));
+          agent = segs.join(' ').replace(/@\w+\s*/,'').replace(/\s+/g,' ').trim();
+        }
+        if (!agent){
+          const m = bodyTxt.match(/My name is\s*(@[A-Za-z]+)?\s*-?\s*([A-Za-z][A-Za-z.'\- ]+?)\s+calling/i);
+          if (m) agent = (m[2]||'').trim();
+        }
+      }
+
+      let apptLocal = '';
+      const raw = (base.latestAppointment || '').trim();
+      {
+        const dm = raw.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+        if (dm){
+          let [, mo, da, yr] = dm;
+          if (yr.length === 2) yr = '20' + yr;
+          let hh = '10', mi = '00';
+          const tm = raw.match(/(\d{1,2}):(\d{2})\s*([AaPp])?\.?[Mm]?/);
+          if (tm){
+            hh = parseInt(tm[1], 10); mi = tm[2];
+            const ap = (tm[3]||'').toLowerCase();
+            if (ap === 'p' && hh < 12) hh += 12;
+            if (ap === 'a' && hh === 12) hh = 0;
+            hh = String(hh).padStart(2,'0');
+          }
+          apptLocal = `${yr}-${String(mo).padStart(2,'0')}-${String(da).padStart(2,'0')}T${hh}:${mi}`;
+        }
+      }
+
+      const d = new Date();
+      const today = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+
+      let sdnd = '';
+      if (apptLocal){
+        const a = apptLocal.slice(0,10);
+        const diff = Math.round((new Date(a) - new Date(today)) / 86400000);
+        sdnd = (diff === 0 || diff === 1) ? 'YES' : 'NO';
+      }
+
+      return { agent, hoLast, territory, apptLocal, today, sdnd, link: currentLeadLink() };
+    } catch(e) {
+      console.error('[CTK] collectOBData error:', e);
+      return { agent:'', hoLast:'', territory:'', apptLocal:'', today:'', sdnd:'', link: currentLeadLink() };
+    }
+  }
+
+const STORE_ALIASES = [
+    ['Chattanooga', /chattanooga/i], ['Cincinnati', /cincinnati|dayton/i], ['Georgia', /georgia|atlanta/i],
+    ['Indianapolis', /indianapolis/i], ['Knoxville', /knoxville|tri[\s-]?cities/i], ['Long Island', /long\s*island/i],
+    ['Nashville', /nashville/i], ['New Jersey', /new\s*jersey/i], ['San Francisco', /san\s*francisco/i],
+    ['South Bend', /south\s*bend/i], ['Toronto', /toronto|\bGTA\b/i], ['Westchester', /westchester/i],
+    // short codes — checked only after full names
+    ['Georgia', /\bGA\s*[ENS]?\b/], ['Chattanooga', /\bchatt\b/i], ['Cincinnati', /\bcincy\b/i],
+    ['Indianapolis', /\bindy\b/i], ['Knoxville', /\bknox\b/i], ['Nashville', /\bnash\b/i],
+    ['Long Island', /\bLI\b/], ['New Jersey', /\bNJ\b/], ['San Francisco', /\bSF\b/],
+    ['South Bend', /\bSB\b/], ['Westchester', /\bWC\b/]
+  ];
+
+function resolveStore(raw){
+    try {
+      const candidates = [];
+      if (raw) candidates.push(String(raw));
+      const sel = safeText('#selectedstorename');
+      if (sel) { candidates.push(parseStoreFromLabel(sel)); candidates.push(sel); }
+      try { const ls = localStorage.getItem('ctk_store'); if (ls) candidates.push(ls); } catch(e){}
+      for (const c of candidates) {
+        for (const [key, re] of STORE_ALIASES) { if (re.test(c)) return key; }
+      }
+    } catch(e){ console.warn('[CTK] resolveStore error:', e); }
+    return '';
+  }
+
+const STORE_STATES = {
+    'Chattanooga':['TN','GA','AL'], 'Cincinnati':['OH','KY','IN'], 'Georgia':['GA'], 'Indianapolis':['IN'],
+    'Knoxville':['TN','VA','KY','NC'], 'Long Island':['NY'], 'Nashville':['TN','KY','AL'], 'New Jersey':['NJ','NY','PA'],
+    'San Francisco':['CA'], 'South Bend':['IN','MI'], 'Toronto':['ON'], 'Westchester':['NY','CT']
+  };
+
+let CTK_STORE_NOTE = '';
+
+function leadState(){
+    try {
+      const box = visibleQS('#leadinformation');
+      const t = box ? (box.innerText || box.textContent || '') : '';
+      const m = t.match(/,\s*([A-Z]{2})\s+(\d{5}|[A-Z]\d[A-Z])/) || t.match(/\b([A-Z]{2})\s+\d{5}(-\d{4})?\b/);
+      return m ? m[1] : '';
+    } catch(e) { return ''; }
+  }
+
+function leadStore(){
+    CTK_STORE_NOTE = '';
+    const sel = resolveStore(), st = leadState();
+    if (!st || !Object.values(STORE_STATES).some(a => a.includes(st))) return sel;
+    if (sel && (STORE_STATES[sel] || []).includes(st)) return sel;
+    const fits = Object.keys(STORE_STATES).filter(k => STORE_STATES[k].includes(st));
+    if (fits.length === 1) { CTK_STORE_NOTE = 'Store selected in Enable+ is ' + (sel || '?') + ' but the lead is in ' + st + ' \u2014 used ' + fits[0]; return fits[0]; }
+    CTK_STORE_NOTE = 'Store selected in Enable+ is ' + (sel || '?') + ' but the lead is in ' + st + ' \u2014 please pick the territory';
+    return '';
+  }
+
+const GLITCH_TERRITORY_MAP = {
+    'Chattanooga':'Chatt','Cincinnati':'Cincy','Georgia':'GA','Indianapolis':'INDY','Knoxville':'Knox',
+    'Long Island':'LI','Nashville':'Nash','New Jersey':'NJ','San Francisco':'SF','South Bend':'SB',
+    'Toronto':'GTA','Westchester':'WC'
+  };
+
+function todayAppt(){ const d = new Date(); return { date: `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')}/${d.getFullYear()}`, time: '' }; }
+
+function todayISO(){
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  }
+
+function toISO(dateStr){
+    try {
+      const m = (dateStr||'').match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+      if (!m) return '';
+      let [, mo, da, yr] = m;
+      if (yr.length === 2) yr = '20' + yr;
+      return `${yr}-${String(mo).padStart(2,'0')}-${String(da).padStart(2,'0')}`;
+    } catch(e) { return ''; }
+  }
+
+function normTime(t){
+    const m = String(t||'').match(/(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]?/);
+    return m ? `${parseInt(m[1],10)}:${m[2]} ${m[3].toUpperCase()}M` : '';
+  }
+
+function to24(t){
+    const m = String(t||'').match(/(\d{1,2}):(\d{2})\s*([AaPp])/);
+    if (!m) return '';
+    let h = parseInt(m[1],10); const ap = m[3].toLowerCase();
+    if (ap === 'p' && h < 12) h += 12;
+    if (ap === 'a' && h === 12) h = 0;
+    return `${String(h).padStart(2,'0')}:${m[2]}`;
+  }
+
+function pageTextForScrape(){
+    try {
+      return Array.from(document.body ? document.body.children : [])
+        .filter(el => {
+          const c = el.classList;
+          if (c && (c.contains('ctk-popup') || c.contains('ctk-fab'))) return false;
+          if (el.id === 'ctk-cal-frame' || el.id === 'ctk-toasts') return false;
+          return el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE';
+        })
+        .map(el => el.innerText || '').join('\n');
+    } catch(e) { return document.body ? (document.body.innerText || '') : ''; }
+  }
+
+const LOG_TIME_RE = /(\d{1,2}\/\d{1,2}\/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*[AaPp][Mm])/g;
+
+function scrapeHistoryAppts(kind){
+    const out = [];
+    try {
+      const txt = pageTextForScrape();
+      const re = new RegExp(kind + '\\s+Appointment\\s*-?\\s*(\\d{1,2}\\/\\d{1,2}\\/\\d{2,4})\\s+(\\d{1,2}:\\d{2}\\s*[AaPp]\\.?[Mm]\\.?)', 'gi');
+      let m;
+      while ((m = re.exec(txt)) !== null) {
+        const time = normTime(m[2]);
+        if (!time) continue;
+        const before = txt.slice(Math.max(0, m.index - 90), m.index);
+        let logTime = '', lm; LOG_TIME_RE.lastIndex = 0;
+        while ((lm = LOG_TIME_RE.exec(before)) !== null) logTime = lm[1];
+        const after = txt.slice(m.index + m[0].length, m.index + m[0].length + 60);
+        out.push({ date: m[1], time, combined: `${m[1]} at ${time}`, pos: m.index, logTime, timeChange: /time\s*change/i.test(after) });
+      }
+    } catch(e) { console.error('[CTK] scrapeHistoryAppts(' + kind + ') error:', e); }
+    return out;
+  }
+
+function scrapeSetAppointments(){ return scrapeHistoryAppts('Set'); }
+
+function scrapeDeletedAppointments(){ return scrapeHistoryAppts('Deleted'); }
+
+function parseLogTime(s){
+    const m = String(s || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2}):(\d{2})\s*([AaPp])/);
+    if (!m) return 0;
+    let h = parseInt(m[4], 10); const ap = m[7].toLowerCase();
+    if (ap === 'p' && h < 12) h += 12; if (ap === 'a' && h === 12) h = 0;
+    return new Date(+m[3], +m[1] - 1, +m[2], h, +m[5], +m[6]).getTime();
+  }
+
+function getApptChange(){
+    const sets = scrapeSetAppointments(), dels = scrapeDeletedAppointments();
+    sets.forEach(s => { s.logMs = parseLogTime(s.logTime); });
+    dels.forEach(d => { d.logMs = parseLogTime(d.logTime); });
+    const loggedSets = sets.filter(s => s.logMs), loggedDels = dels.filter(d => d.logMs);
+    const haveLog = loggedSets.length > 0;                     // real history rows found -> ignore anything else on the page
+    let S = haveLog ? loggedSets : sets.slice(), Dl = haveLog ? loggedDels : dels.slice(), newestDel = null, partner = null;
+    if (haveLog) {
+      S.sort((a, b) => b.logMs - a.logMs || a.pos - b.pos);
+      Dl.sort((a, b) => b.logMs - a.logMs || a.pos - b.pos);
+      for (const d of Dl) {                                    // newest Deleted row that has a Set row logged with it
+        const cand = S.filter(s => Math.abs(s.logMs - d.logMs) <= 120000 && s.combined !== d.combined)
+                      .sort((a, b) => Math.abs(a.logMs - d.logMs) - Math.abs(b.logMs - d.logMs));
+        if (cand.length) { newestDel = d; partner = cand[0]; break; }
+      }
+      if (!newestDel) newestDel = Dl[0] || null;
+    } else {
+      newestDel = Dl[0] || null;                               // no logged times: fall back to page position
+      if (newestDel) {
+        const above = S.filter(s => s.pos < newestDel.pos);
+        const p = above.length ? above[above.length - 1] : null;
+        if (p && p.combined !== newestDel.combined) partner = p;
+        if (!partner && newestDel.timeChange) partner = S.find(s => s.pos > newestDel.pos && s.combined !== newestDel.combined) || null;
+      }
+    }
+    const rescheduled = !!partner;
+    let newestSet = S[0] || null;
+    if (!haveLog && rescheduled && (!newestSet || newestSet.pos > newestDel.pos)) newestSet = partner;
+    const result = { newestSet, newestDel: rescheduled ? newestDel : (Dl[0] || null), rescheduled,
+                     newAppt: rescheduled ? partner : null, original: rescheduled ? newestDel : newestSet };
+    console.log('[CTK] Appt history:', result);
+    return result;
+  }
+
+function apptNote(kind, a){ return a ? (kind + ' Appointment row' + (a.logTime ? ' \u2022 logged ' + a.logTime : '')) : ''; }
+
+function isVisible(el){ try { return !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length)); } catch(e) { return true; } }
+
+function visibleQS(sel){ const all = safeQSAll(sel); const vis = all.filter(isVisible); return vis.length ? vis[vis.length - 1] : (all[all.length - 1] || null); }
+
+function leadNameLink(){
+    const box = visibleQS('#leadinformation');
+    if (!box) return null;
+    const links = Array.from(box.querySelectorAll('a'));
+    return links.find(a => cleanPersonName(a.textContent).split(' ').length >= 1 && /[A-Za-z]{2,}/.test(cleanPersonName(a.textContent))) || null;
+  }
+
+function cleanPersonName(s){
+    return String(s || '').replace(/\u00a0/g, ' ').replace(/\(.*?\)|\[.*?\]/g, ' ').replace(/[#+]/g, ' ')
+      .split(/\s+/).filter(t => t && /[A-Za-z]/.test(t) && !/\d/.test(t)).join(' ').trim();
+  }
+
+const LEAD_BAD_LINK_RE = /repeatcustomer|addnewlead/i;
+
+const LEAD_ID_KEY_RE   = /lead[_-]?(id|num|no|number)\b|hdnlead|hflead|hidlead|lead[_-]?key/i;
+
+const LEAD_OTHER_RE    = /repeat|orig|prev|parent|old|related|dup|source|phone|cell|zip/i;
+
+let CTK_LEAD_SOURCE = '';
+
+function addressBarLeadId(){ return LEAD_BAD_LINK_RE.test(location.search) ? '' : (new URLSearchParams(location.search).get('L') || ''); }
+
+function currentLeadId(){
+    const found = [];
+    const add = (id, from) => { if (id && /^\d{5,}$/.test(id)) found.push([id, from]); };
+    try {
+      // 1) lead-ID fields Enable+ keeps in the page (hidden inputs / elements named like LeadID)
+      safeQSAll('input[type=hidden], [id], [name]').forEach(el => {
+        const key = (el.id || '') + ' ' + (el.getAttribute('name') || '');
+        if (!LEAD_ID_KEY_RE.test(key) || LEAD_OTHER_RE.test(key)) return;
+        const v = String(el.value != null && el.tagName === 'INPUT' ? el.value : (el.textContent || '')).trim();
+        const m = v.match(/^\D{0,20}(\d{5,})\D{0,5}$/); if (m) add(m[1], 'lead-ID field');
+      });
+      // 2) page variables such as leadid = 18892957
+      try {
+        const PW = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+        ['leadid', 'leadId', 'LeadID', 'LeadId', 'currentLeadId', 'CurrentLeadID', 'selectedLeadId'].forEach(k => {
+          try { const v = PW[k]; if (v != null && /^\d{5,}$/.test(String(v))) add(String(v), 'page variable'); } catch(e) {}
+        });
+      } catch(e) {}
+      // 3) a "Lead ID / Lead # / Lead Number" label on screen (not "Original/Previous Lead ID")
+      const txt = pageTextForScrape();
+      const re = /\bLead\s*(?:ID|#|No\.?|Number)\s*[:#]?\s*(\d{5,})/gi; let m;
+      while ((m = re.exec(txt)) !== null) {
+        if (LEAD_OTHER_RE.test(txt.slice(Math.max(0, m.index - 20), m.index))) continue;
+        add(m[1], 'Lead ID on screen'); break;
+      }
+      // 4) the lead name link (ignoring repeat-customer / add-new-lead links)
+      const a = leadNameLink(), href = (a && a.getAttribute('href')) || '';
+      if (!LEAD_BAD_LINK_RE.test(href)) { m = href.match(/[?&]L=(\d+)/i); if (m) add(m[1], 'lead name link'); }
+      // 5) the page's own form address
+      const f = document.forms && document.forms[0], act = f ? (f.getAttribute('action') || '') : '';
+      if (!LEAD_BAD_LINK_RE.test(act)) { m = act.match(/[?&]L=(\d+)/i); if (m) add(m[1], 'page form'); }
+    } catch(e) { console.warn('[CTK] currentLeadId error:', e); }
+    // 6) address bar — only if it's a normal lead link
+    add(addressBarLeadId(), 'address bar');
+    const pick = found[0] || ['', 'not found'];
+    CTK_LEAD_SOURCE = pick[1];
+    if (new Set(found.map(x => x[0])).size > 1) console.warn('[CTK] lead number candidates:', found, '=> using', pick);
+    return pick[0];
+  }
+
+function currentLeadLink(){
+    const id = currentLeadId();
+    if (!id) return '';
+    if (id === addressBarLeadId()) return location.href.replace(/#.*$/, '');      // the lead's own address, exactly as Enable+ shows it
+    return location.origin + '/Lead?L=' + id;                                     // address bar is another lead -> clean link
+  }
+
+function flashChip(chip, label){
+    try {
+      if (!chip) return;
+      const orig = chip.dataset.label || chip.textContent;
+      chip.textContent = label;
+      chip.style.opacity = '0.75';
+      setTimeout(() => { try { chip.textContent = chip.dataset.label || orig; chip.style.opacity = '1'; } catch(e){} }, 1400);
+    } catch(e) { console.error('[CTK] flashChip error:', e); }
+  }
+
+function openForm(url, p, chip, missing, win, helper){
+  if(!currentLeadId()||!chip?.dataset.leadId||chip.dataset.leadId!==currentLeadId()){try{win?.close();}catch{}showToast('Lead changed or could not be identified. Reopen the form from the correct lead.');return;}
+  if(!/^https:\/\/forms\.monday\.com\/forms\/[a-f0-9]+(?:\?|$)/i.test(url))throw Error('Unexpected form destination');
+    // v10.2.4 — unique ticket per click: the form only accepts details carrying this same ticket
+    const nonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    p.set('sixxform', nonce);
+    const full = url + (url.indexOf('?') >= 0 ? '&' : '?') + p.toString();
+    // v10.1.4 — hand date/link values to the form-page helper (monday can't pre-fill those)
+    try {
+      if (typeof GM_setValue === 'function') {
+        const tok = (url.match(/\/forms\/([a-z0-9]+)/i) || [])[1] || '';
+        const fields = (helper || []).map(h => ({ title: h.title, kind: h.kind, value: h.value || '',
+          appt: h.appt ? { date: h.appt.date, time: h.appt.time } : null, note: h.note || '' }));
+        const leadId = currentLeadId();
+        GM_setValue('sixx-form-payload-'+nonce, JSON.stringify({ token: tok, ts: Date.now(), nonce, lead: leadNameParts().full, leadId, ver: CTK_VER, debug: CTK_DEBUG, fields }));
+        CTK_DEBUG = '';
+      }
+    } catch(e) { console.warn('[CTK] could not save helper values:', e); }
+    try {
+      if (win && !win.closed) win.location.href = full;
+      else window.open(full, '_blank', 'noopener');
+    } catch(e) { window.open(full, '_blank', 'noopener'); }
+    flashChip(chip, '\u2713 Opened');
+    try {
+      const nm = leadNameParts().full, id = currentLeadId();
+      if (id) showToast('Opened for: ' + (nm || 'unknown lead') + ' #' + id + ' (' + CTK_LEAD_SOURCE + ')', '#0E7A0D');
+      else { showToast('Opened for: ' + (nm || 'unknown lead') + ' \u2014 couldn\u2019t confirm the lead number, E+ link left blank', '#B00020'); }
+    } catch(e) {}
+    if (CTK_STORE_NOTE) showToast(CTK_STORE_NOTE, '#B45309');
+    if (missing && missing.length) showToast('Check & fill manually: ' + missing.join(' \u2022 '));
+  }
+
+function leadNameParts(){
+    const full = cleanPersonName(leadNameLink()?.textContent);
+    const parts = full.split(/\s+/).filter(Boolean);
+    return { full, first: parts[0] || '', last: parts.length > 1 ? parts[parts.length-1] : (parts[0] || '') };
+  }
+
+let CTK_DEBUG = '';
+
+function getPullUpChange(){
+    const sets = scrapeSetAppointments().filter(s => (s.logMs = parseLogTime(s.logTime)));
+    const dels = scrapeDeletedAppointments().filter(d => (d.logMs = parseLogTime(d.logTime)));
+    const pairs = [];
+    dels.forEach(d => {
+      const cand = sets.filter(s => Math.abs(s.logMs - d.logMs) <= 120000 && s.combined !== d.combined)
+                       .sort((a, b) => Math.abs(a.logMs - d.logMs) - Math.abs(b.logMs - d.logMs));
+      if (cand.length) pairs.push({ original: d, newAppt: cand[0] });
+    });
+    pairs.sort((a, b) => (b.original.logMs - a.original.logMs) || ((b.original.timeChange ? 1 : 0) - (a.original.timeChange ? 1 : 0)));
+    const newestSet = sets.slice().sort((a, b) => b.logMs - a.logMs)[0] || null;
+    const result = { pair: pairs[0] || null, newestSet };
+    console.log('[CTK] Pull Up time-change pairs:', pairs, '=>', result);
+    const allS = scrapeSetAppointments(), allD = scrapeDeletedAppointments();
+    CTK_DEBUG = ['History rows the toolkit saw:']
+      .concat(allS.map(s => '  SET ' + s.combined + '  | logged: ' + (s.logTime || 'NONE (ignored)')))
+      .concat(allD.map(d => '  DEL ' + d.combined + '  | logged: ' + (d.logTime || 'NONE (ignored)') + (d.timeChange ? ' | Time Change' : '')))
+      .concat(['Chosen -> Original: ' + (result.pair ? result.pair.original.combined : 'none') + ' | New: ' + (result.pair ? result.pair.newAppt.combined : (newestSet ? newestSet.combined : 'none'))])
+      .join('\n');
+    return result;
+  }
+
+function showPullUpForm(chip){
+    try {
+      const D = collectOBData(), pu = getPullUpChange(), store = leadStore(), missing = [];
+      const p = new URLSearchParams();
+      if (D.agent) p.set('dup__of_who_is_this_pull_up_for_', D.agent);
+      if (store) p.set('status5', store); else missing.push('Territory');
+      if (D.hoLast) p.set('text_mksp3my0', D.hoLast); else missing.push('Customer Last Name');
+      const original = pu.pair ? pu.pair.original : null;
+      const newAppt  = pu.pair ? pu.pair.newAppt  : pu.newestSet;
+      if (!original) missing.push('Original Appointment (no time change found in the Enable+ history)');
+      if (!newAppt)  missing.push('New Appointment');
+      // dates go through the form-page helper only (monday ignores dates in the link)
+      openForm(PULL_UP_FORM_URL, p, chip, missing, null, [
+        { title:"What's your name?", kind:'select', value: D.agent || '', fuzzy:true, note:'Your Enable+ name' },
+        { title:'Who initiated this pull up?', kind:'select', value: D.agent || '', fuzzy:true, note:'Your name (the form says coaches/MGRs put their own name)' },
+        { title:'Enabled Link',         kind:'link',     value: currentLeadLink() },
+        { title:'Original Appointment', kind:'datetime', appt: original, note: original ? apptNote('Deleted', original) + (original.timeChange ? ' \u2022 Time Change' : '') : 'No time change in the history \u2014 fill manually' },
+        { title:'New Appointment',      kind:'datetime', appt: newAppt,  note: apptNote('Set', newAppt) }
+      ]);
+    } catch(e) { console.error('[CTK] showPullUpForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+function showOBForm(chip){
+    try {
+      const D = collectOBData(), ch = getApptChange(), ter = OB_TERRITORY_MAP[leadStore()] || '', missing = [];
+      const p = new URLSearchParams();
+      if (D.agent) p.set('status1', JSON.stringify([D.agent]));                 // multi-select = list format
+      if (D.hoLast) p.set('text_mkspg1wc', D.hoLast); else missing.push('H/O Last Name');
+      if (ter) p.set('dropdown9', ter); else missing.push('Territory');
+      if (ch.newestSet) {
+        const diff = Math.round((new Date(toISO(ch.newestSet.date) + 'T00:00') - new Date(todayISO() + 'T00:00')) / 86400000);
+        p.set('status7', (diff === 0 || diff === 1) ? 'YES' : 'NO');
+      } else { missing.push('Appt Date Time'); missing.push('SD/ND'); }
+      p.set('text4', currentLeadLink());
+      p.set('checkbox1', 'NO');
+      openForm(OB_FORM_URL, p, chip, missing, null, [
+        { title:'Name Dropdown', kind:'select', value: D.agent || '', fuzzy:true, note:'Your Enable+ name' },
+        { title:'Appt Date Time', kind:'datetime', appt: ch.newestSet, note: apptNote('Set', ch.newestSet) },
+        { title:'Date',           kind:'date',     appt: todayAppt(),  note: "Today's date" }
+      ]);
+    } catch(e) { console.error('[CTK] showOBForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+function showCancelSaveForm(chip){
+    try {
+      const D = collectOBData();
+      const p = new URLSearchParams();
+      if (D.agent) p.set('multi_select2__1', JSON.stringify([D.agent]));
+      p.set('label__1', 'SAVE VIA PHONE');
+      p.set('e__link__1', currentLeadLink());
+      openForm(CS_FORM_URL, p, chip, [], null, [
+        { title:'Confirmer /SS Agent', kind:'select', value: D.agent || '', fuzzy:true, note:'Your Enable+ name' },
+        { title:'Date of Submission', kind:'date', appt: todayAppt(), note: "Today's date" }
+      ]);
+    } catch(e) { console.error('[CTK] showCancelSaveForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+const RESULT_CELL_RE = /^(result(ed)?\s*[-:]\s*)?(demo\s+no\s+sale|no\s+demo|not\s+home|not\s+covered|sold|ora|dns)\b|^result(ed)?\s*[-:]/i;
+
+const SALES_RESULT_RE = /^(result(ed)?\s*[-:]\s*)?(demo\s+no\s+sale|no\s+demo|not\s+home|not\s+covered|sold|demo\s+sold|dns)\b/i;
+
+const NOT_A_PERSON_RE = /\b(sales|rep|reps|schedule|scheduled|change|changed|reason|capacity|cancel|cancelled|canceled|resched\w*|unavailable|available|conflict|weather|sick|emergency|office|customer|homeowner|request|requested|time|area|ride|along|assigned|unassigned|confirmed|pending|appointment|confirm|message|text|call|note|notes|machine|voicemail|answer|result|lead|demo|sold|home|covered|ora)\b/i;
+
+function cleanRepName(s){
+    const t = String(s || '').replace(/^@\w+\s*[-\u2013:]\s*/, '').replace(/\(.*?\)/g, '').replace(/\s+/g, ' ').trim();
+    if (!CAL_NAME_RE.test(t)) return '';
+    if (RESULT_CELL_RE.test(t) || NOT_A_PERSON_RE.test(t)) return '';
+    return t;
+  }
+
+function scrapeResultRep(){
+    try {
+      const LOG = /(\d{1,2}\/\d{1,2}\/\d{4}\s+\d{1,2}:\d{2}:\d{2}\s*[AaPp][Mm])/;
+      const lines = pageTextForScrape().split(/\r?\n/).map(s => s.replace(/\u00a0/g, ' ').trim()).filter(Boolean);
+      const hits = [];
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/(set|deleted)\s+appointment/i.test(line)) continue;
+        const cells = line.split(/\t+/).map(c => c.trim()).filter(Boolean);
+        const ci = cells.findIndex(c => c.length < 40 && SALES_RESULT_RE.test(c));
+        if (ci < 0) continue;
+        // rep = the cell right after the result; if the row wraps, the next line
+        const rep = cleanRepName(cells[ci + 1] || (ci === cells.length - 1 ? (lines[i + 1] || '') : ''));
+        if (!rep) continue;
+        const lm = line.match(LOG) || (lines[i - 1] || '').match(LOG);
+        hits.push({ rep, result: cells[ci], logTime: lm ? lm[1] : '', logMs: parseLogTime(lm ? lm[1] : ''), pos: i });
+      }
+      if (!hits.length) return null;
+      hits.sort((a, b) => (b.logMs - a.logMs) || (a.pos - b.pos));         // newest result row
+      console.log('[CTK] Result rows:', hits, '=>', hits[0]);
+      return hits[0];
+    } catch(e) { console.error('[CTK] scrapeResultRep error:', e); return null; }
+  }
+
+function mapCurrentResult(r){
+    const t = String(r || '').toLowerCase();
+    if (/demo\s+no\s+sale/.test(t)) return 'Demo No Sale';
+    if (/no\s+demo/.test(t))        return 'No Demo';
+    if (/not\s+home/.test(t))       return 'Not Home';
+    if (/not\s+covered/.test(t))    return 'Not Covered';
+    return '';
+  }
+
+function buildArcForm(type, chip, cal, win){
+    try {
+      const D = collectOBData(), ch = getApptChange(), ter = OB_TERRITORY_MAP[leadStore()] || '', hist = scrapeResultRep(), missing = [];
+      // v10.8.8 — Rep to Result FAIL-SAFE: fill the rep only when we're sure it belongs to THIS appointment
+      let rep = '', repNote = '', repWarn = '';
+      const og = ch.original, ogTxt = og ? og.date + (og.time ? ' ' + og.time : '') : 'the OG appointment';
+      if (cal) {
+        const calRaw = (cal.found && cal.sure && cal.assignedRep) ? cal.assignedRep : '';   // v10.8.8 — only a certain block
+        const calNA  = /not\s+assigned/i.test(calRaw);
+        const calRep = (calRaw && !calNA) ? calRaw : '';
+        // a history result row only counts if it was logged on/after the OG appointment's date (else it's an older appointment)
+        const ogIso = og ? toISO(og.date) : '', ogStart = ogIso ? new Date(ogIso + 'T00:00').getTime() : 0;
+        const histOK = !!(hist && hist.rep && ogStart && hist.logMs && hist.logMs >= ogStart);
+        const histOld = !!(hist && hist.rep && !histOK);
+        const same = (a, b) => String(a).toLowerCase().replace(/[^a-z]/g, '') === String(b).toLowerCase().replace(/[^a-z]/g, '');
+        if (calRep && histOK && !same(calRep, hist.rep)) {
+          repWarn = '\u26a0 Calendar shows ' + calRep + ' but the result row says ' + hist.rep + ' \u2014 check the calendar for ' + ogTxt + ' and type the correct rep.';
+        } else if (calRep) {
+          rep = calRep; repNote = '\u2713 From the Enable+ appointment calendar (' + ogTxt + ')' + (histOK ? ' \u2014 matches the result row' : '');
+        } else if (calNA) {
+          repWarn = '\u26a0 Calendar shows NOT ASSIGNED for ' + ogTxt + ' \u2014 check with the coach and type the rep.';
+        } else if (histOK) {
+          rep = hist.rep; repNote = '\u2713 From the result row for this appointment (' + hist.result + ' \u2022 logged ' + hist.logTime + ') \u2014 lead not found on the calendar';
+        } else {
+          repWarn = '\u26a0 Couldn\u2019t confirm the rep: ' + ((cal.found && !cal.sure) ? (cal.why || 'calendar block unclear') : 'lead not found on the calendar for ' + ogTxt)
+                  + (histOld ? ' and the only result row (' + hist.rep + ', logged ' + hist.logTime + ') is from an older appointment' : '')
+                  + ' \u2014 check the calendar and type the rep.';
+        }
+        console.log('[CTK] Rep to Result rep check:', { og, cal, hist, histOK, rep, repWarn });
+      } else {
+        rep = hist ? hist.rep : '';
+        repNote = hist ? 'From the result row in Enable+ history (' + hist.result + (hist.logTime ? ' \u2022 logged ' + hist.logTime : '') + ')' : '';
+      }
+      const p = new URLSearchParams();
+      if (D.agent) p.set('name', D.agent);
+      p.set('multi_select7r2xra4b', JSON.stringify([type]));
+      p.set('multi_selectxupu03ur', JSON.stringify(['Confirmation']));
+      if (ter) p.set('territory_7_3_23', ter); else missing.push('Territory');
+      p.set('text', currentLeadLink());
+      if (rep) p.set('text_mknryjd6', rep); else missing.push(repWarn ? 'Which Sales Rep? ' + repWarn : 'Which Sales Rep? (no result row found in the Enable+ history)');
+      if (!ch.original) missing.push('Date of OG Appointment');
+      if (type === 'Rep to Result') p.set('single_select__1', ch.rescheduled ? 'Yes' : 'No');
+      // this form can't take URL pre-fill (no edit access) — the helper fills these on the page
+      const helper = [
+        { title:'Your Name',              kind:'text', value: D.agent || '' },
+        { title:'Which Sales Rep?',       kind:'text', value: rep, note: repWarn || repNote },
+        { title:'Enabled+ Link',          kind:'text', value: currentLeadLink() },
+        { title:'Date of OG Appointment', kind:'date', appt: ch.original, note: apptNote(ch.rescheduled ? 'Deleted' : 'Set', ch.original) }
+      ];
+      if (type === 'Appointment Result Change') {
+        const cur = hist ? mapCurrentResult(hist.result) : '';
+        if (cur) helper.splice(1, 0, { title:'Current Lead Result', kind:'select', value: cur, note: repNote });
+      }
+      if (type === 'Rep to Result' && ch.rescheduled) helper.push({ title:'Reset Date and Time', kind:'datetime', appt: ch.newAppt, note: apptNote('Set', ch.newAppt) });
+      if (chip) chip.style.opacity = '1';
+      openForm(ARC_FORM_URL, p, chip, missing, win || null, helper);
+      if (cal) showToast(rep ? 'Sales Rep = ' + rep : repWarn, rep ? '#0E7A0D' : '#B91C1C');
+    } catch(e) { console.error('[CTK] buildArcForm error:', e); flashChip(chip, 'Error'); try { win && win.close(); } catch(_){} }
+  }
+
+function showRepToResultForm(chip){
+    let win = null;                                                         // open the tab NOW so the browser doesn't block it
+    try {
+      win = window.open('', '_blank');
+      if (win) { try { win.opener = null; win.document.write('<p style="font:15px Tahoma,sans-serif;padding:24px">Checking the Enable+ appointment calendar for the sales rep\u2026</p>'); } catch(e){} }
+    } catch(e) { win = null; }
+    try {
+      const ch = getApptChange(), nm = leadNameParts(), og = ch.original;
+      if (chip) { chip.textContent = 'Checking calendar\u2026'; chip.style.opacity = '0.7'; }
+      try { CTK_CAL_LEAD_SOURCE = collectMondayLead().source || ''; } catch(e) { CTK_CAL_LEAD_SOURCE = ''; }
+      lookupCalendarRep(nm.full, og ? og.time : '', og ? og.date : '')
+        .then(cal => buildArcForm('Rep to Result', chip, cal || { found:false }, win))
+        .catch(() => buildArcForm('Rep to Result', chip, { found:false }, win));
+    } catch(e) { console.error('[CTK] showRepToResultForm error:', e); flashChip(chip, 'Error'); try { win && win.close(); } catch(_){} }
+  }
+
+function showApptResultChangeForm(chip){ try { buildArcForm('Appointment Result Change', chip); } catch(e) { console.error('[CTK] showApptResultChangeForm error:', e); flashChip(chip, 'Error'); } }
+
+function showOOTForm(chip){
+    try {
+      const D = collectOBData(), nm = leadNameParts(), ch = getApptChange(), appt = ch.newestSet, missing = [];
+      let city = '';
+      try { const m = String(collectLeadData().cityStateZip || '').match(/^\s*([A-Za-z .'\-]+?),?\s+([A-Z]{2})\b/); if (m) city = m[1].trim(); } catch(e) {}
+      const key = c => String(c || '').toLowerCase().replace(/\bsaint\b/g, 'st').replace(/[^a-z]/g, '');
+      const listed = city ? (OOT_CITIES.find(c => key(c) === key(city)) || '') : '';
+      const pick = listed || (city ? 'Not Listed' : '');
+      const p = new URLSearchParams();
+      if (D.agent) p.set('name', D.agent); else missing.push('Confirmer');
+      if (nm.first) p.set('text_mkp22d5e', nm.first); else missing.push('Lead First Name');
+      if (nm.last)  p.set('text_mkp2c8r4', nm.last);  else missing.push('Lead Last Name');
+      if (pick) p.set('dropdown_mkp2czd3', JSON.stringify([pick])); else missing.push('Lead City');
+      if (pick === 'Not Listed') p.set('short_texthk3nkghe', city);
+      p.set('text_mkp2vdke', currentLeadLink());
+      if (!appt) missing.push('Appt Date');
+      const helper = [
+        { title:'Appt Date',       kind:'date',   appt: appt, note: apptNote('Set', appt) },
+        { title:'Confirmer',       kind:'text',   value: D.agent || '' },
+        { title:'Lead First Name', kind:'text',   value: nm.first || '' },
+        { title:'Lead Last Name',  kind:'text',   value: nm.last || '' },
+        { title:'Lead City',       kind:'select', value: pick, note: !city ? '' : listed ? 'From the lead\u2019s address' : city + ' isn\u2019t on the form\u2019s list \u2014 picked Not Listed' }
+      ];
+      if (pick === 'Not Listed') helper.push({ title:'Short text', kind:'text', value: city, note:'The lead\u2019s city' });
+      helper.push({ title:'E+ Link', kind:'text', value: currentLeadLink() });
+      openForm(OOT_FORM_URL, p, chip, missing, null, helper);
+    } catch(e) { console.error('[CTK] showOOTForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+function showBadLeadsForm(chip){
+    try {
+      const D = collectOBData(), L = collectMondayLead(), ter = OB_TERRITORY_MAP[leadStore()] || '', missing = [];
+      const p = new URLSearchParams();
+      if (D.agent) p.set('text_mm2h3xw2', D.agent);
+      p.set('e__link_mkkhzskt', currentLeadLink());
+      if (ter) p.set('store_mkkkt3j8', ter); else missing.push('Store');
+      if (L.source) p.set('text_mkth6p95', L.source);
+      openForm(BAD_LEADS_FORM_URL, p, chip, missing);
+    } catch(e) { console.error('[CTK] showBadLeadsForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+function showGlitchLeadsForm(chip){
+    try {
+      const ch = getApptChange(), ter = GLITCH_TERRITORY_MAP[leadStore()] || '', missing = [];
+      const p = new URLSearchParams();
+      if (!ch.newestSet) missing.push('Date of Appt');
+      p.set('link', currentLeadLink());
+      if (ter) p.set('status7', ter);
+      openForm(GLITCH_LEADS_FORM_URL, p, chip, missing, null, [
+        { title:'Date of Appt', kind:'date', appt: ch.newestSet },
+        { title:'E+ Link',      kind:'link', value:currentLeadLink() }
+      ]);
+    } catch(e) { console.error('[CTK] showGlitchLeadsForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+function showApptCreditForm(chip){
+    try {
+      const D = collectOBData(), ch = getApptChange(), missing = [];
+      const p = new URLSearchParams();
+      if (D.agent) p.set('short_text0__1', D.agent);
+      p.set('nj_e__link', currentLeadLink());
+      if (!ch.newestSet) missing.push('Appt Date');
+      openForm(APPT_CREDIT_FORM_URL, p, chip, missing, null, [ { title:'Appt Date', kind:'datetime', appt: ch.newestSet } ]);
+    } catch(e) { console.error('[CTK] showApptCreditForm error:', e); flashChip(chip, 'Error'); }
+  }
+
+const CALENDAR_URL = 'https://www.enabledplus.com/WebForms/AppointmentCalendar.aspx';
+
+const CAL_TIME_RE       = /^\d{1,2}:\d{2}\s*[AaPp]\.?[Mm]\.?/;
+
+const CAL_STATUS_RE     = /^[\s\-:()]*(live\s+|msg\s+|message\s+)?(confirmed|assigned|unconfirmed|pending|left\s+message|rescheduled|ride\s*-?\s*along)[\s\-:()]*$/i;
+
+const CAL_UNASSIGNED_RE = /^[\s\-:()]*(not\s+assigned|unassigned|no\s+rep)[\s\-:()]*$/i;
+
+const CAL_SETDATE_RE    = /^\d{1,2}\/\d{1,2}(\/\d{2,4})?\s*-?\s*\d{1,2}:\d{2}/;
+
+const CAL_NAME_RE       = /^[A-Za-z][A-Za-z.'\-]*,?(\s+[A-Za-z][A-Za-z.'\-]*,?){1,3}$/;
+
+let CTK_CAL_DEBUG = '';
+
+let CTK_CAL_LEAD_SOURCE = '';
+
+const CAL_SOURCE_WORDS_RE = /\b(home\s*show|show|event|kiosk|referral|internet|web|website|google|facebook|meta|tv|radio|mail|mailer|canvass\w*|self[\s-]?gen|lead|leads|ads?|digital|online|store|yelp|angi|angie'?s?|home\s*advisor|homeadvisor|thumbtack|bing|youtube|instagram|partner|retail|costco|lowe'?s|depot|fair|expo|booth|inbound|outbound|sweepstakes|promo|marketing|campaign|list|database|previous|customer|homeowner|source)\b/i;
+
+function isCalRepName(c){
+    if (!c || !CAL_NAME_RE.test(c)) return false;
+    if (CAL_SOURCE_WORDS_RE.test(c) || NOT_A_PERSON_RE.test(c)) return false;
+    if (STORE_ALIASES.some(([, re]) => re.test(c))) return false;            // a territory, not a person
+    if (CTK_CAL_LEAD_SOURCE && normName(c) === normName(CTK_CAL_LEAD_SOURCE)) return false;
+    return true;
+  }
+
+function normName(s){ return String(s||'').toLowerCase().replace(/\+/g,' ').replace(/[^a-z\s]/g,' ').replace(/\s+/g,' ').trim(); }
+
+function nameTokens(s){ return normName(s).split(' ').filter(Boolean); }
+
+function isLeadLine(line, leadTok){
+    const t = nameTokens(line);
+    if (!t.length || t.length > 5 || !leadTok.length) return false;
+    return t.includes(leadTok[0]) && t.includes(leadTok[leadTok.length - 1]);
+  }
+
+function leadInText(txt, leadName){
+    const tok = nameTokens(leadName), n = ' ' + normName(txt) + ' ';
+    return tok.length > 0 && n.includes(' ' + tok[0] + ' ') && n.includes(' ' + tok[tok.length - 1] + ' ');
+  }
+
+function cleanRep(l){ return l.replace(/\(.*?\)/g, '').replace(/\s+/g, ' ').trim(); }
+
+function parseCalendarText(text, leadName, apptTime){
+    const res = { found:false, assignedRep:'', ridealong:false, ridealongRep:'' };
+    const leadTok = nameTokens(leadName);
+    if (!leadTok.length) return res;
+    const lines = String(text||'').split(/\r?\n/).map(s => s.replace(/\u00a0/g,' ').trim()).filter(Boolean);
+    const blocks = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (!isLeadLine(lines[i], leadTok)) continue;
+      const win = [];
+      for (let j = i + 1; j < lines.length && win.length < 10; j++) {
+        if (isLeadLine(lines[j], leadTok)) break;
+        win.push(lines[j]);
+        if (/^@/.test(lines[j])) break;
+      }
+      // time line: starts with a time, or a short line containing one (e.g. "Ridealong 6:30 PM")
+      const tIdx = win.findIndex(l => CAL_TIME_RE.test(l) || (/\b\d{1,2}:\d{2}\s*[AaPp]\.?[Mm]\b/.test(l) && l.length <= 25 && !CAL_SETDATE_RE.test(l)));
+      if (tIdx < 0) continue;
+      let rep = '', repIdx = -1, repSure = false, repLine = '';
+      // rep written on the same line as the time ("2:00 PM Matt Davis")
+      const sameLine = cleanRep(win[tIdx].replace(CAL_TIME_RE, ''));
+      if (sameLine && isCalRepName(sameLine)) { rep = sameLine; repIdx = tIdx; repSure = true; }
+      // v10.6 — the rep can ONLY be the first line after the time (+ any status lines like "Confirmed").
+      // If that line isn't a person's name (set date, source, @setter, territory…) there is no rep -> "Not Assigned".
+      if (!rep) {
+        for (let k = tIdx + 1; k < win.length; k++) {
+          const l = win[k];
+          if (CAL_UNASSIGNED_RE.test(l)) { rep = 'Not Assigned'; repIdx = k; repSure = true; break; }
+          if (CAL_STATUS_RE.test(l)) continue;                  // "Confirmed" / "Assigned" -> rep is on the next line
+          if (l.length <= 25 && STORE_ALIASES.some(([, re]) => re.test(l))) continue;   // territory line ("GA N", "Toronto")
+          const c = cleanRep(l);
+          if (isCalRepName(c)) { rep = c; repIdx = k; repSure = true; } else { rep = 'Not Assigned'; repLine = l; }   // v10.8.8 — unsure
+          break;
+        }
+        if (!rep) { rep = 'Not Assigned'; repSure = true; }      // nothing after the time at all
+      }
+      const rideZone = win.slice(0, repIdx >= 0 ? Math.min(win.length, repIdx + 3) : Math.min(win.length, 5));
+      const isRide = rideZone.some(l => /ride\s*-?\s*along/i.test(l));
+      const hasSetter = win.some(l => /^@/.test(l) || CAL_SETDATE_RE.test(l));      // main appointment blocks carry these
+      blocks.push({ time: normTime(win[tIdx]), rep, repSure, repLine, isRide, rideBy: isRide ? 'Ridealong label' : '', hasSetter, lines: win });
+    }
+    // Backup rule: same lead listed twice at the same time with different reps = the extra block is a ridealong.
+    // The main appointment is the block with the set date / @setter line.
+    const byTime = {};
+    blocks.filter(b => !b.isRide).forEach(b => { (byTime[b.time] = byTime[b.time] || []).push(b); });
+    Object.values(byTime).forEach(group => {
+      if (group.length < 2 || new Set(group.map(b => b.rep)).size < 2) return;
+      const main = group.find(b => b.hasSetter) || group[0];
+      group.forEach(b => { if (b !== main) { b.isRide = true; b.rideBy = 'same lead & time listed twice'; } });
+    });
+    CTK_CAL_DEBUG = 'Calendar blocks found for ' + leadName + ':\n' + (blocks.length
+      ? blocks.map((b, i) => '  #' + (i + 1) + ' ' + b.time + ' | rep: ' + (b.rep || '?') + ' | ' + (b.isRide ? 'RIDEALONG (' + b.rideBy + ')' : 'main') + '\n     ' + b.lines.join(' / ')).join('\n')
+      : '  none');
+    if (!blocks.length) return res;
+    const want = normTime(apptTime);
+    const pick = arr => (want && arr.find(b => b.time === want)) || arr[0] || null;
+    const main = pick(blocks.filter(b => !b.isRide));
+    const ride = pick(blocks.filter(b => b.isRide));
+    res.found = !!(main || ride);
+    if (main) res.assignedRep = main.rep;
+    // v10.8.8 — FAIL-SAFE: is this rep certainly the one for THIS appointment?
+    const mains = blocks.filter(b => !b.isRide), atTime = want ? mains.filter(b => b.time === want) : mains;
+    res.sure = false; res.why = '';
+    if (!main) res.why = 'only a ridealong block was found for this lead';
+    else if (want && !atTime.length) res.why = 'the lead is on the calendar at ' + mains.map(b => b.time).join(', ') + ', not at the appointment time ' + want;
+    else if (!want && mains.length > 1) res.why = 'the lead is on the calendar more than once and the appointment time is unknown';
+    else if (new Set(atTime.map(b => normName(b.rep))).size > 1) res.why = 'the lead is listed more than once at ' + (want || 'that time') + ' with different reps (' + atTime.map(b => b.rep).join(' / ') + ')';
+    else if (!main.repSure) res.why = 'the line under the time ("' + main.repLine + '") doesn\u2019t look like a rep name or "Not Assigned"';
+    else res.sure = true;
+    if (ride) { res.ridealong = true; res.ridealongRep = (ride.rep === 'Not Assigned') ? '' : ride.rep; res.rideBy = ride.rideBy; }
+    console.log('[CTK] Calendar blocks for ' + leadName + ':', blocks, '=>', res);
+    return res;
+  }
+
+function fetchCalendarText(){
+    return fetch(CALENDAR_URL, { credentials:'include' })
+      .then(r => r.ok ? r.text() : '')
+      .then(html => {
+        if (!html) return '';
+        const prepped = html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(div|p|tr|td|th|li|table|h[1-6])>/gi, '$&\n');
+        const doc = new DOMParser().parseFromString(prepped, 'text/html');
+        doc.querySelectorAll('script,style').forEach(n => n.remove());
+        return doc.body ? (doc.body.textContent || '') : '';
+      });
+  }
+
+function markRideAlongs(doc){
+    try {
+      const FW = doc.defaultView, RA = /ride\s*-?\s*along/i;
+      doc.querySelectorAll('img, [title], [class], [style], [alt]').forEach(el => {
+        if (el.getAttribute('data-ctk-ra')) return;
+        const cls = typeof el.className === 'string' ? el.className : '';
+        const style = el.getAttribute('style') || '';
+        let hit = (el.tagName === 'IMG' && (RA.test(el.getAttribute('alt') || '') || /ride/i.test(el.getAttribute('src') || '')))
+               || RA.test(el.getAttribute('title') || '') || /ride[\s_-]?along/i.test(cls)
+               || (/url\(/i.test(style) && /ride/i.test(style));
+        if (!hit && FW && FW.getComputedStyle) {
+          for (const pseudo of ['::before', '::after']) {
+            try { const c = FW.getComputedStyle(el, pseudo).content; if (c && RA.test(c)) { hit = true; break; } } catch(e) {}
+          }
+        }
+        if (hit && !RA.test(el.textContent || '')) {
+          el.setAttribute('data-ctk-ra', '1');
+          const m = doc.createElement('div'); m.textContent = 'Ridealong'; m.setAttribute('data-ctk-ra', '1');
+          if (el.tagName === 'IMG' && el.parentNode) el.parentNode.insertBefore(m, el); else el.appendChild(m);
+        }
+      });
+    } catch(e) { console.warn('[CTK] markRideAlongs error:', e); }
+  }
+
+const CAL_NAV_BAD = /delete|remove|cancel|save|assign|log\s*out|sign\s*out|preview|context/i;
+
+function navLabel(el){
+    return [el.value, el.textContent, el.getAttribute('title'), el.getAttribute('alt'), el.getAttribute('aria-label'),
+            el.id, el.getAttribute('name'), el.getAttribute('href'), el.getAttribute('src')].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+function clickCalendarNav(doc, dir){
+    const want = dir === 'prev' ? /prev|«|‹|<<|◄|◀|←|&lt;&lt;/i : /next|»|›|>>|►|▶|→|&gt;&gt;/i;
+    const cands = Array.from(doc.querySelectorAll('a, button, input[type=button], input[type=submit], input[type=image], [onclick], [role=button]'))
+      .map(el => ({ el, l: navLabel(el) }))
+      .filter(c => c.l && c.l.length < 160 && want.test(c.l) && !CAL_NAV_BAD.test(c.l));
+    if (!cands.length) return false;
+    cands.sort((a, b) => (/block/i.test(b.l) - /block/i.test(a.l)) || (a.l.length - b.l.length));   // prefer "… Block" buttons
+    try { cands[0].el.click(); console.log('[CTK] Calendar: clicked', dir, '->', cands[0].l); return true; } catch(e) { return false; }
+  }
+
+function tryCalendarDateBox(doc, apptDate){
+    const iso = toISO(apptDate); if (!iso) return false;
+    const [y, m, d] = iso.split('-'), us = `${m}/${d}/${y}`;
+    const box = Array.from(doc.querySelectorAll('input[type=text], input[type=date], input:not([type])'))
+      .find(i => i.type === 'date' || /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test((i.value || '').trim()));
+    if (!box) return false;
+    const val = box.type === 'date' ? iso : us;
+    if ((box.value || '').trim() === val) return false;
+    const FW = doc.defaultView || window;
+    box.value = val;
+    try { box.dispatchEvent(new FW.Event('change', { bubbles: true })); } catch(e) {}   // ASP.NET AutoPostBack fires on change
+    const scope = box.form || (box.parentElement && box.parentElement.parentElement) || doc;
+    const go = Array.from(scope.querySelectorAll('input[type=submit], input[type=button], button, a'))
+      .find(b => { const l = navLabel(b); return /\b(go|search|view|show|find|refresh|load)\b/i.test(l) && !CAL_NAV_BAD.test(l); });
+    if (go) setTimeout(() => { try { go.click(); } catch(e) {} }, 300);
+    console.log('[CTK] Calendar: searched date', val, go ? '(+ clicked ' + navLabel(go) + ')' : '');
+    return true;
+  }
+
+function calViewDates(doc){
+    try {
+      const out = [];
+      doc.querySelectorAll('td, th').forEach(td => {
+        const t = (td.textContent || '').replace(/\s+/g, ' ').trim();
+        const d = t.match(/^(?:sun|mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?)[a-z]*\s*(\d{1,2})\/(\d{1,2})\/(\d{4})$/i);
+        if (d && td.children.length <= 3) { const iso = d[3] + '-' + String(d[1]).padStart(2, '0') + '-' + String(d[2]).padStart(2, '0'); if (!out.includes(iso)) out.push(iso); }
+      });
+      return out;
+    } catch(e) { return []; }
+  }
+
+function lookupCalendarRep(leadName, apptTime, apptDate){
+  if(document.querySelector('.ctk-fab,.ctk-popup')||document.getElementById('ctk-dup-frame'))return Promise.resolve({found:false,sure:false});
+    return new Promise(resolve => {
+      const fail = { found:false, assignedRep:'', ridealong:false, ridealongRep:'' };
+      if (!leadName) { resolve(fail); return; }
+      const iso = toISO(apptDate || '');
+      const diffDays = iso ? Math.round((new Date(iso + 'T00:00') - new Date(todayISO() + 'T00:00')) / 86400000) : 0;
+      const maxSteps = Math.min(Math.abs(diffDays) + 1, 31);
+      let frame = null, loads = 0, loadedAt = 0, navSince = 0, steps = 0, triedBox = false, done = false, poll = null;
+      const started = Date.now();
+      const finish = r => { if (done) return; done = true; if (poll) clearInterval(poll); try { frame && frame.remove(); } catch(e){} resolve(r || fail); };
+      const fallbackFetch = () => { if (poll) clearInterval(poll); poll = null; fetchCalendarText().then(t => { const r = t ? parseCalendarText(t, leadName, apptTime) : fail; if (r.found) { r.sure = false; r.why = 'the calendar was read without its dates (backup method)'; } finish(r); }).catch(() => finish(fail)); };
+      try {
+        frame = document.createElement('iframe');
+        frame.id = 'ctk-cal-frame';
+        frame.name = 'ctk-cal-frame';                                          // tells the toolkit not to start inside this frame
+        frame.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms'); // blocks frame-busting / popups
+        frame.style.cssText = 'position:fixed;left:-12000px;top:0;width:1400px;height:900px;opacity:0;pointer-events:none;border:0;';
+        frame.onload = () => { loads++; loadedAt = Date.now(); };
+        frame.src = CALENDAR_URL + '#ctk-cal';
+        document.body.appendChild(frame);
+      } catch(e) { fallbackFetch(); return; }
+
+      poll = setInterval(() => {
+        let doc = null, txt = '';
+        try { doc = frame.contentDocument; txt = (doc && doc.body) ? (doc.body.innerText || '') : ''; }
+        catch(e) { fallbackFetch(); return; }                                 // frame not readable
+        const vd = doc ? calViewDates(doc) : [];
+        const onDate = !iso || vd.includes(iso);                              // v10.8.8 — view must show the appointment's date
+        const dated = r => { if (r && r.found && iso && !vd.length) { r.sure = false; r.why = 'couldn\u2019t confirm the calendar was showing ' + apptDate; } return r; };
+        if (txt && onDate && leadInText(txt, leadName)) {
+          markRideAlongs(doc); txt = doc.body.innerText || txt;
+          const r = parseCalendarText(txt, leadName, apptTime);
+          if (r.found) { clearInterval(poll); poll = null; setTimeout(() => { try { finish(dated(parseCalendarText(frame.contentDocument.body.innerText, leadName, apptTime))); } catch(e) { finish(dated(r)); } }, 400); return; }
+        }
+        if (Date.now() - started > 30000) { finish(fail); return; }              // give up after ~30s
+        if (navSince) {                                                         // waiting for the calendar to change days
+          if (loadedAt > navSince) navSince = 0;                                // page reloaded (postback)
+          else if (Date.now() - navSince > 4000) { navSince = 0; loadedAt = Date.now(); }  // updated in place
+          else return;
+        }
+        if (!loads && !loadedAt) { if (Date.now() - started > 9000) fallbackFetch(); return; }
+        if (Date.now() - loadedAt < 2500) return;                              // let the calendar finish drawing
+        // lead isn't on this view — move toward the appointment date
+        if (diffDays !== 0 && doc) {
+          if (!triedBox) { triedBox = true; if (tryCalendarDateBox(doc, apptDate)) { navSince = Date.now(); return; } }
+          if (steps < maxSteps && clickCalendarNav(doc, diffDays < 0 ? 'prev' : 'next')) { steps++; navSince = Date.now(); return; }
+        }
+        finish((txt && onDate && vd.length) ? parseCalendarText(txt, leadName, apptTime) : fail);   // never read another day's view
+      }, 400);
+    });
+  }
+
+function showCancelledLeadForm(chip){
+    // open the tab NOW (during the click) so the browser doesn't block it while the calendar loads
+    let win = null;
+    try {
+      win = window.open('', '_blank');
+      if (win) { try { win.opener = null; win.document.write('<p style="font:15px Tahoma,sans-serif;padding:24px">Checking the Enable+ appointment calendar for the sales rep\u2026</p>'); } catch(e){} }
+    } catch(e) { win = null; }
+    try {
+      const D = collectOBData(), ch = getApptChange(), nm = leadNameParts();
+      const ter = CAL_TERRITORY_MAP[leadStore()] || '';
+      const appt = ch.newestSet;
+      const apptTime = appt ? appt.time : '';
+      let lastMin = '';
+      if (appt) {
+        const iso = toISO(appt.date), t = to24(appt.time);
+        if (iso && t) { const mins = (new Date(iso + 'T' + t) - new Date()) / 60000; lastMin = (mins >= 0 && mins <= 60) ? 'YES' : 'NO'; }
+      }
+      if (chip) { chip.textContent = 'Checking calendar\u2026'; chip.style.opacity = '0.7'; }
+      try { CTK_CAL_LEAD_SOURCE = collectMondayLead().source || ''; } catch(e) { CTK_CAL_LEAD_SOURCE = ''; }
+
+      lookupCalendarRep(nm.full, apptTime, appt ? appt.date : '').then(cal => {
+        try {
+          const missing = [];
+          const p = new URLSearchParams();
+          if (D.agent) p.set('dropdown', JSON.stringify([D.agent]));
+          if (nm.first) p.set('short_textsky24kzc', nm.first); else missing.push('Homeowner First Name');
+          if (nm.last)  p.set('short_textbnnhvcn5', nm.last);  else missing.push('Homeowner Last Name');
+          if (ter) p.set('dup__of_territory', ter); else missing.push('Territory');
+          // v10.8.8 — FAIL-SAFE: only fill the rep / RA when the calendar block is certainly this appointment
+          const calOK = !!(cal.found && cal.sure && cal.assignedRep);
+          const calWarn = !cal.found ? '\u26a0 Lead not found on the appointment calendar' + (appt ? ' for ' + appt.date + ' ' + apptTime : '') + ' \u2014 check the calendar and fill Sales Rep and RA REP? yourself.'
+                        : !calOK ? '\u26a0 Couldn\u2019t confirm the rep: ' + (cal.why || 'no rep found') + ' \u2014 check the calendar and fill Sales Rep and RA REP? yourself.' : '';
+          if (calOK) {
+            p.set('name', cal.assignedRep);
+            p.set('dropdown2', JSON.stringify([cal.ridealong ? 'yes' : 'no']));
+          } else {
+            missing.push('Sales Rep & RA REP? ' + calWarn);
+          }
+          if (apptTime && CAL_APPT_TIMES.includes(apptTime)) p.set('appt_time6', JSON.stringify([apptTime])); else missing.push('Appointment Time');
+          if (lastMin) p.set('status3', lastMin);
+          p.set('link', currentLeadLink());
+          if (chip) chip.style.opacity = '1';
+          const okTime = (apptTime && CAL_APPT_TIMES.includes(apptTime)) ? apptTime : '';
+          CTK_DEBUG = CTK_CAL_DEBUG || 'Calendar: lead not found on the calendar view';
+          openForm(CAL_FORM_URL, p, chip, missing, win, [
+            { title:'Who is submitting this form? (Your name)', kind:'select', value: D.agent || '', fuzzy:true, note:'Your Enable+ name' },
+            { title:'Sales Rep "Name" or "Not Assigned"', kind:'text',   value: calOK ? cal.assignedRep : '', note: calOK ? '\u2713 From the Enable+ appointment calendar (' + apptTime + ' block)' : calWarn },
+            { title:'Appointment Time', kind:'select', value: okTime, note: apptNote('Set', appt) },
+            { title:'RA REP?',          kind:'select', value: calOK ? (cal.ridealong ? 'yes' : 'no') : '',
+              note: !calOK ? '' : cal.ridealong ? 'Ridealong block found' + (cal.ridealongRep ? ': ' + cal.ridealongRep : '') + (cal.rideBy ? ' (' + cal.rideBy + ')' : '')
+                                                    : 'No ridealong block under this lead on the calendar' },
+            { title:'E Link',           kind:'link',   value: currentLeadLink() },
+            { title:"Today's Date",     kind:'date',   appt: todayAppt(), note: "Today's date" }
+          ]);
+          if (calOK) {
+            showToast('Calendar: Rep = ' + cal.assignedRep + ' \u2022 RA = ' +
+              (cal.ridealong ? ('Yes' + (cal.ridealongRep ? ' (' + cal.ridealongRep + ')' : '')) : 'No'), '#0E7A0D');
+          } else showToast(calWarn, '#B91C1C');
+          console.log('[CTK] Cancelled Lead rep check:', { appt, cal, calOK, calWarn });
+        } catch(e) { console.error('[CTK] showCancelledLeadForm (after calendar) error:', e); flashChip(chip, 'Error'); try { win && win.close(); } catch(_){} }
+      });
+    } catch(e) { console.error('[CTK] showCancelledLeadForm error:', e); flashChip(chip, 'Error'); try { win && win.close(); } catch(_){} }
+  }
+
+function parseStoreFromLabel(val){
+    if(!val) return '';
+    const clean=val.replace(/\u00a0/g,' ').trim();
+    if(clean.includes('-')){const parts=clean.split('-').map(s=>s.trim()).filter(Boolean);return parts[parts.length-1];}
+    return clean;
+  }
+
+function getAppointmentFromWindow(){
+    try {
+      const d = String(window.appointmentdate  || '').trim();
+      let   t = String(window.appointmenttime  || '').trim();
+      // v10.1 — strip timezone suffix (ET, CT, PT, MT, EST, CST, etc.) that the page clock injects
+      t = t.replace(/\s*[A-Z]{1,4}T$/i, '').trim();
+      // Validate both look like actual date/time strings before combining
+      if (d && t && /\d{1,2}\/\d{1,2}\/\d{2,4}/.test(d) && /\d{1,2}:\d{2}/.test(t)) {
+        return `${d} at ${t}`;
+      }
+    } catch(e) {
+      console.warn('[CTK] getAppointmentFromWindow error:', e);
+    }
+    return null;
+  }
+
+function scrapeAppointmentFallback(){
+    const text = document.body?.innerText || '';
+
+    // Attempt 1: dedicated combo pattern (most reliable)
+    const combo = text.match(
+      /Appointment\s*(?:Date|Day)[^0-9]*(\d{1,2}\/\d{1,2}\/\d{2,4})[^0-9]*Appointment\s*Time[^0-9]*(\d{1,2}:\d{2}\s?[AaPp][Mm])/i
+    );
+    if (combo) return `${combo[1]} at ${combo[2]}`;
+
+    // Attempt 2: independent patterns — but SKIP the Enable+ page clock
+    // The page clock shows "HH:MM AM/PM ET" with a timezone suffix — real
+    // appointment times never have "ET", "CT", "PT", etc. after them.
+    const dateMatch = text.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})/);
+    // Find all times on the page, filter out any followed by a timezone abbreviation
+    const allTimes = [...text.matchAll(/\b((?:1[0-2]|0?[1-9]):[0-5]\d\s?[AaPp][Mm])(\s*[A-Z]{1,4}T)?\b/gi)];
+    const apptTimes = allTimes.filter(m => !m[2]); // reject matches with timezone suffix (ET, CT, PT, etc.)
+    if (dateMatch && apptTimes.length > 0) return `${dateMatch[1]} at ${apptTimes[0][1]}`;
+
+    return null;
+  }
+
+function cleanAddressPart(s){
+    return safeTrim(String(s || '')
+      .replace(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g, ' ')
+      .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp]\.?[Mm]\.?)?(?:\s*\b[A-Z]{1,4}T\b)?/g, ' ')
+      .replace(/\b(?:at|on)\s*$/i, '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/^[\s,;\-]+|[\s,;\-]+$/g, ''));
+  }
+
+function collectLeadData(){
+    try {
+      const leadDiv=visibleQS('#leadinformation');
+      const fullName=cleanPersonName((leadNameLink() || leadDiv?.querySelector('a'))?.textContent)||'';
+      const firstName=fullName.split(' ')[0]||'';
+
+      // v10.1 — glitch-safe address scraping with Enable+ selectors + body text fallback
+      let address = '';
+      let cityStateZip = '';
+
+      // Try Enable+ specific selectors first
+      const addrSelectors = [
+        '.lead-attribute.address', '[data-address]', '.address',
+        '#leadaddress', '.leadaddress', '[id*="address"]',
+        '.lead-detail-address', '.lead-info-address'
+      ];
+      for (const sel of addrSelectors) {
+        const val = safeTrim(safeQS(sel)?.textContent);
+        if (val && val.length > 3) { address = val; break; }
+      }
+
+      const cszSelectors = [
+        '.lead-attribute.city-state-zip', '[data-city-state-zip]', '.city-state-zip',
+        '#leadcitystatezip', '.leadcitystatezip', '[id*="citystate"]',
+        '.lead-detail-city', '.lead-info-city'
+      ];
+      for (const sel of cszSelectors) {
+        const val = safeTrim(safeQS(sel)?.textContent);
+        if (val && val.length > 3) { cityStateZip = val; break; }
+      }
+
+      // Fallback: scrape address from body text near the lead info
+      if (!address || !cityStateZip) {
+        try {
+          const bodyTxt = document.body?.innerText || '';
+          const lines = bodyTxt.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          for (let i = 0; i < lines.length; i++) {
+            const ln = lines[i];
+            // Look for "Address:" label
+            const addrLabel = ln.match(/^(?:Address|Street)\s*:?\s*(.+)$/i);
+            if (addrLabel && addrLabel[1].trim().length > 3 && !address) { address = addrLabel[1].trim(); continue; }
+            // Look for street address pattern (number + street name)
+            if (!address && /^\d{1,5}\s+[A-Za-z]/.test(ln) && ln.length > 5 && ln.length < 80) {
+              address = ln;
+              // Next line is often city, state zip
+              if (!cityStateZip && i + 1 < lines.length) {
+                const next = lines[i + 1];
+                if (/[A-Za-z]+,?\s*[A-Z]{2}\s+\d{5}/.test(next)) { cityStateZip = next; }
+              }
+              continue;
+            }
+            // Look for city/state/zip pattern
+            if (!cityStateZip && /^[A-Za-z\s]+,?\s*[A-Z]{2}\s+\d{5}/.test(ln)) { cityStateZip = ln; }
+          }
+        } catch(e) { console.warn('[CTK] address body scrape fallback failed:', e); }
+      }
+
+      const storeName=parseStoreFromLabel(safeText('#selectedstorename'));
+
+      // v10.1 — glitch-safe appointment scraping with validation
+      let latestAppointment=null;
+      try { const sa = scrapeSetAppointments(); if (sa.length) latestAppointment = sa[0].combined; } catch(e){}
+      if(!latestAppointment) latestAppointment=getAppointmentFromWindow();
+      if(!latestAppointment){
+        try {
+          const histCells=safeQSAll('.historycolumn, .history, .timeline, .appointment-history');
+          const APPT_LINE=/(?:Set Appointment|Set Via Call|Assigned Appointment|Appointment)[^\d]*(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(\d{1,2}:\d{2}\s?[AaPp][Mm])/i;
+          histCells.some(entry=>{ const m=(entry.textContent||'').match(APPT_LINE); if(m){ latestAppointment=`${m[1]} at ${m[2].replace(/\s*[A-Z]{1,4}T$/i,'').trim()}`; return true; } });
+          if(!latestAppointment) histCells.some(entry=>{ const m=(entry.textContent||'').match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s+(\d{1,2}:\d{2}\s?[AaPp][Mm])/); if(m){ latestAppointment=`${m[1]} at ${m[2].replace(/\s*[A-Z]{1,4}T$/i,'').trim()}`; return true; } });
+        } catch(e) { console.warn('[CTK] history scrape failed:', e); }
+      }
+      if(!latestAppointment){
+        try {
+          let apptDate=safeTrim(safeQS('.lead-attribute.appointment-date, .appointment-date, [data-appointment-date]')?.textContent)
+                        || safeVal('input[name="appointment_date"]');
+          let apptTime=safeTrim(safeQS('.lead-attribute.appointment-time, .appointment-time, [data-appointment-time]')?.textContent)
+                        || safeVal('input[name="appointment_time"]');
+          // Strip timezone from appointment time field too
+          if(apptTime) apptTime = apptTime.replace(/\s*[A-Z]{1,4}T$/i,'').trim();
+          if(apptDate&&apptTime) latestAppointment=`${apptDate} at ${apptTime}`;
+        } catch(e) { console.warn('[CTK] appt field scrape failed:', e); }
+      }
+      if(!latestAppointment) { try { latestAppointment=scrapeAppointmentFallback(); } catch(e) { console.warn('[CTK] appt fallback failed:', e); } }
+
+      // v10.6 — strip any date/time that got scraped along with the address, and cut city/state/zip right after the ZIP
+      address = cleanAddressPart(address);
+      cityStateZip = cleanAddressPart(cityStateZip);
+      { const z = cityStateZip.match(/^(.*?\b[A-Z]{2}\s*,?\s*(?:\d{5}(?:-\d{4})?|[A-Z]\d[A-Z]\s?\d[A-Z]\d))/); if (z) cityStateZip = z[1].trim(); }
+
+      // v10.1 — validate scraped data before returning
+      if (address && address.length < 3) address = '';
+      if (cityStateZip && cityStateZip.length < 3) cityStateZip = '';
+      if (latestAppointment && !/\d/.test(latestAppointment)) latestAppointment = null;
+
+      return { firstName, address, cityStateZip, storeName, latestAppointment };
+    } catch(e) {
+      console.error('[CTK] collectLeadData error:', e);
+      return { firstName:'', address:'', cityStateZip:'', storeName:'', latestAppointment:null };
+    }
+  }
+
+function ctkMondayFormHelper(){
+    const W = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+    const token = (location.pathname.match(/\/forms\/([a-z0-9]+)/i) || [])[1] || '';
+    const urlNonce = new URLSearchParams(location.search).get('sixxform') || '';
+    const readPayload = () => { try { return JSON.parse((typeof GM_getValue === 'function' ? GM_getValue('sixx-form-payload-'+urlNonce, '') : '') || 'null'); } catch(e) { return null; } };
+    // ONLY the details whose ticket matches this tab's link. No ticket / old ticket = an old tab: never fill it.
+    const matches = p => !!(p && Date.now()>=p.ts && Date.now()-p.ts<15*60*1000 && Array.isArray(p.fields) && p.fields.length && token && p.token === token && urlNonce && p.nonce === urlNonce);
+    const recentForThisForm = p => !!(p && p.token === token && Date.now() - (p.ts || 0) < 3 * 60 * 1000);
+    const first = readPayload();
+    if (matches(first)) { runHelper(first); return; }
+    if (!urlNonce) { if (recentForThisForm(first)) showOldTab(first); return; }   // an older form tab (opened before tickets / reloaded)
+    // the newest details can reach this tab a moment late — wait for the ones with OUR ticket
+    const t0 = Date.now();
+    const waiter = setInterval(() => {
+      const p = readPayload();
+      if (matches(p)) { clearInterval(waiter); console.log('[CTK helper] details arrived after ' + (Date.now() - t0) + 'ms'); runHelper(p); }
+      else if (Date.now() - t0 > 8000) {
+        clearInterval(waiter);
+        if (recentForThisForm(p) && p.nonce !== urlNonce) showOldTab(p); else showNotice('Toolkit: this lead\u2019s details didn\u2019t come through, so nothing was auto-filled. Close this tab and click the form button in Enable+ again.');
+      }
+    }, 250);
+    function showOldTab(p){
+      showNotice('\u26A0 This is an OLD form tab \u2014 its answers belong to a lead you worked earlier. The toolkit opened a NEW tab for '
+        + (p.lead || 'your current lead') + (p.leadId ? ' #' + p.leadId : '') + '. Close this tab and use the new one.');
+    }
+    function showNotice(msg){
+      const go = () => {
+        if (!document.body) { setTimeout(go, 200); return; }
+        const n = document.createElement('div');
+        n.id = 'sixx-form-helper';
+        n.style.cssText = 'position:fixed;right:16px;bottom:16px;width:330px;z-index:2147483647;background:#fff;border:3px solid #B00020;border-radius:10px;box-shadow:0 12px 30px rgba(0,0,0,.3);font:700 13px/1.45 Tahoma,Verdana,Segoe UI,sans-serif;color:#7a0016;padding:12px;';
+        n.textContent = msg;
+        document.body.appendChild(n);
+      };
+      go();
+    }
+
+  function runHelper(payload){
+
+    const pad = n => String(n).padStart(2, '0');
+    const norm = s => String(s || '').replace(/[*"\u201C\u201D'\u2018\u2019]/g, '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    const reEsc = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const SKIP_TYPES = ['hidden', 'checkbox', 'radio', 'file', 'submit', 'button'];
+    const CTRL_SEL = '[role="combobox"], [aria-haspopup], [class*="select"], [class*="Select"], [class*="dropdown"], [class*="Dropdown"], button';
+
+    function parts(appt){
+      if (!appt) return null;
+      const m = String(appt.date || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
+      if (!m) return null;
+      let [, mo, da, yr] = m; if (yr.length === 2) yr = '20' + yr;
+      const t = String(appt.time || '').match(/(\d{1,2}):(\d{2})\s*([AaPp])/);
+      const h12 = t ? parseInt(t[1], 10) : 0, mi = t ? t[2] : '00', ap = t ? t[3].toUpperCase() + 'M' : '';
+      let h24 = h12; if (ap === 'PM' && h24 < 12) h24 += 12; if (ap === 'AM' && h24 === 12) h24 = 0;
+      return { iso: `${yr}-${pad(mo)}-${pad(da)}`, us: `${pad(mo)}/${pad(da)}/${yr}`, eu: `${pad(da)}/${pad(mo)}/${yr}`,
+               day: String(parseInt(da, 10)), yr, t24: t ? `${pad(h24)}:${mi}` : '', t12: t ? `${h12}:${mi} ${ap}` : '', hasTime: !!t };
+    }
+    function displayValue(f){
+      if (f.kind === 'date' || f.kind === 'datetime') {
+        const p = parts(f.appt); if (!p) return '';
+        return (f.kind === 'datetime' && p.hasTime) ? `${p.us} ${p.t12}` : p.us;
+      }
+      return f.value || '';
+    }
+    function fire(el, type){
+      try { const Ev = /mouse|click/.test(type) ? W.MouseEvent : W.Event; el.dispatchEvent(new Ev(type, { bubbles: true, cancelable: true })); } catch(e) {}
+    }
+    // Set a value the way React-based forms recognise it
+    function setVal(input, val){
+      try {
+        const proto = input.tagName === 'TEXTAREA' ? W.HTMLTextAreaElement.prototype : W.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+        input.focus();
+        setter.call(input, val);
+        input.dispatchEvent(new W.Event('input', { bubbles: true }));
+        input.dispatchEvent(new W.Event('change', { bubbles: true }));
+        input.blur();
+      } catch(e) { console.warn('[CTK helper] setVal failed:', e); }
+    }
+
+    // Find the question with this exact title -> { box, inputs, ctrl }
+    function findQuestion(title, needInput){
+      const target = norm(title);
+      const els = document.querySelectorAll('label, legend, h1, h2, h3, h4, h5, h6, p, span, div');
+      // titles of the OTHER questions we fill — a question's inputs must come before the next one of these
+      const others = new Set(payload.fields.map(x => norm(x.title)).filter(t => t !== target));
+      const innermost = (el, t) => !Array.from(el.children).some(c => norm(c.textContent) === t);
+      for (const el of els) {
+        if (el.closest('#ctk-form-helper')) continue;
+        if (el.children.length > 4 || norm(el.textContent) !== target) continue;
+        if (!innermost(el, target)) continue;                                  // use the deepest element holding the title
+        let stopAt = null;
+        for (const o of els) {
+          if (o.closest('#ctk-form-helper') || !(el.compareDocumentPosition(o) & Node.DOCUMENT_POSITION_FOLLOWING) || el.contains(o)) continue;
+          const t = norm(o.textContent);
+          if (others.has(t) && innermost(o, t)) { stopAt = o; break; }
+        }
+        const after = x => !!(el.compareDocumentPosition(x) & Node.DOCUMENT_POSITION_FOLLOWING)
+                        && (!stopAt || !!(x.compareDocumentPosition(stopAt) & Node.DOCUMENT_POSITION_FOLLOWING));
+        let node = el;
+        for (let i = 0; i < 6 && node; i++) {
+          node = node.parentElement;
+          if (!node) break;
+          if ((node.innerText || '').length > target.length + 260) break;   // grew into other questions — stop
+          const inputs = Array.from(node.querySelectorAll('input, textarea'))
+            .filter(x => !SKIP_TYPES.includes(x.type) && !x.closest('#ctk-form-helper') && after(x));
+          const ctrl = Array.from(node.querySelectorAll(CTRL_SEL)).find(after) || inputs[0] || null;
+          if (inputs.length || (!needInput && ctrl)) return { box: node, inputs, ctrl };
+        }
+      }
+      return null;
+    }
+
+    // Is this label already showing as the selected answer?
+    // ---- name matching (capitalisation, nicknames, small typos: Gwen/Gwendolyn, Elliot/Elliott, Gweondolyn, Ciarra) ----
+    function lev(a, b){
+      const m = a.length, n = b.length; if (!m) return n; if (!n) return m;
+      let prev = Array.from({ length: n + 1 }, (_, j) => j);
+      for (let i = 1; i <= m; i++) {
+        const cur = [i];
+        for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = cur;
+      }
+      return prev[n];
+    }
+    const nameToks = s => norm(s).replace(/[^a-z\s-]/g, ' ').split(/\s+/).filter(Boolean);
+    function nameScore(opt, want){
+      const o = nameToks(opt), w = nameToks(want);
+      if (!o.length || !w.length || o.length > 4) return 0;
+      if (o.join(' ') === w.join(' ')) return 100;
+      const f = w[0], l = w[w.length - 1];
+      const sim = (x, y) => x === y || (x.length >= 3 && y.length >= 3 && (x.startsWith(y) || y.startsWith(x)))
+                          || (Math.min(x.length, y.length) >= 4 && lev(x, y) <= 2);
+      if (w.length > 1 && o.includes(f) && o.includes(l)) return 90;
+      if (o.length >= 2 && w.length >= 2 && sim(o[0], f) && sim(o[o.length - 1], l)) return 80;
+      if (o.length === 1 && o[0] === f) return 50;                       // list only has a first name ("Frankie")
+      return 0;
+    }
+
+    function selectedHas(box, label, fuzzy){
+      const clone = box.cloneNode(true);
+      clone.querySelectorAll('[role="listbox"], [role="option"]').forEach(n => n.remove());
+      // read each text piece separately — chips often sit flush against other text ("2:00 PMSelect")
+      const pieces = [], tw = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+      let n; while ((n = tw.nextNode())) pieces.push(n.nodeValue);
+      if (fuzzy) return pieces.some(t => t.split(',').some(x => nameScore(x, label) >= 70));
+      return pieces.some(t => new RegExp('(^|[^a-z0-9])' + reEsc(label) + '($|[^a-z0-9])', 'i').test(t.trim()) || norm(t) === norm(label)
+                              || t.split(',').some(x => norm(x) === norm(label)));
+    }
+    function selectOption(f, q){
+      if (selectedHas(q.box, f.value, f.fuzzy)) return 'filled';      // already selected (e.g. by pre-fill) — don't toggle it off
+      const ctrl = q.ctrl;
+      if (!ctrl) return 'notfound';
+      fire(ctrl, 'mousedown'); fire(ctrl, 'mouseup'); fire(ctrl, 'click');
+      try { ctrl.focus(); } catch(e) {}
+      setTimeout(() => {
+        const want = norm(f.value);
+        const opts = Array.from(document.querySelectorAll('[role="option"], li, [class*="option"], [class*="Option"]'))
+          .filter(o => !o.closest('#ctk-form-helper') && !q.box.contains(o) || o.getAttribute('role') === 'option');
+        let opt = null;
+        if (f.fuzzy) {
+          let best = 0, firstNameOnly = [];
+          opts.forEach(o => {
+            const sc = nameScore(o.textContent, f.value);
+            if (sc === 50) firstNameOnly.push(o);
+            if (sc >= 70 && sc > best) { best = sc; opt = o; }
+          });
+          if (!opt && firstNameOnly.length === 1) opt = firstNameOnly[0];  // only if that first name is unique in the list
+          if (!opt) f._nomatch = true;
+          else f._picked = (opt.textContent || '').trim();
+        } else {
+          opt = opts.find(o => norm(o.textContent) === want) || null;
+        }
+        if (opt) { fire(opt, 'mousedown'); fire(opt, 'mouseup'); fire(opt, 'click'); }
+        setTimeout(() => { try { ctrl.dispatchEvent(new W.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); } catch(e) {} }, 150);
+      }, 400);
+      return 'filled';
+    }
+
+    // Type a value one character at a time, like a person (for masked / picker inputs)
+    function typeVal(input, val){
+      try {
+        const proto = input.tagName === 'TEXTAREA' ? W.HTMLTextAreaElement.prototype : W.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+        input.focus();
+        setter.call(input, ''); input.dispatchEvent(new W.Event('input', { bubbles: true }));
+        let cur = '';
+        for (const ch of String(val)) {
+          input.dispatchEvent(new W.KeyboardEvent('keydown', { key: ch, bubbles: true }));
+          cur += ch; setter.call(input, cur);
+          try { input.dispatchEvent(new W.InputEvent('input', { bubbles: true, data: ch, inputType: 'insertText' })); }
+          catch(e) { input.dispatchEvent(new W.Event('input', { bubbles: true })); }
+          input.dispatchEvent(new W.KeyboardEvent('keyup', { key: ch, bubbles: true }));
+        }
+        input.dispatchEvent(new W.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        input.dispatchEvent(new W.Event('change', { bubbles: true }));
+        input.blur();
+      } catch(e) { console.warn('[CTK helper] typeVal failed:', e); }
+    }
+    function clearThenSet(input, val){
+      try {
+        const proto = input.tagName === 'TEXTAREA' ? W.HTMLTextAreaElement.prototype : W.HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, '');
+        input.dispatchEvent(new W.Event('input', { bubbles: true }));
+        input.dispatchEvent(new W.Event('change', { bubbles: true }));
+      } catch(e) {}
+      setVal(input, val);
+    }
+    // date strategies, tried in order until the form shows the right date
+    const DATE_STRATEGIES = ['standard', 'clear', 'type', 'iso'];
+
+    function tryFill(f, attempt){
+      const val = displayValue(f);
+      if (!val) return 'missing';
+      const q = findQuestion(f.title, f.kind !== 'select');
+      if (!q) return 'notfound';
+      if (f.kind === 'select') return selectOption(f, q);
+      const inputs = q.inputs, first = inputs[0];
+      if (f.kind === 'text' || f.kind === 'link') {
+        if (first.value !== f.value) setVal(first, f.value);
+        return 'filled';
+      }
+      const strategy = DATE_STRATEGIES[Math.min(attempt || 0, DATE_STRATEGIES.length - 1)];
+      const put = strategy === 'type' ? typeVal : strategy === 'clear' ? clearThenSet : setVal;
+      const p = parts(f.appt);
+      const ph = (first.placeholder || '').toUpperCase();
+      let dv = p.us;                                                          // US accounts default to MM/DD/YYYY
+      if (first.type === 'date' || /YYYY-MM-DD/.test(ph) || strategy === 'iso') dv = p.iso;
+      else if (first.type === 'datetime-local') dv = `${p.iso}T${p.t24}`;
+      else if (/^DD/.test(ph)) dv = p.eu;
+      f._busyFill = true;
+      if (f.kind === 'datetime' && p.hasTime && first.type !== 'datetime-local') {
+        if (inputs.length >= 2) {
+          put(first, dv);
+          const second = inputs[1], ph2 = (second.placeholder || '').toUpperCase();
+          put(second, (second.type === 'time' || /^HH:MM$/.test(ph2)) ? p.t24 : p.t12);
+        } else {
+          put(first, `${dv} ${p.t12}`);
+        }
+      } else {
+        put(first, dv);
+      }
+      f._busyFill = false;
+      return 'filled';
+    }
+
+    // Does the text in the form hold exactly this date? (MM/DD/YYYY, YYYY-MM-DD or "Oct 20, 2026")
+    const MONTHS = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+    function formDateMatches(v, p, euFirst){
+      const s = String(v || '');
+      let m, mo, da, yr;
+      if ((m = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/))) { yr = m[1]; mo = m[2]; da = m[3]; }
+      else if ((m = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/))) { yr = m[3].length === 2 ? '20' + m[3] : m[3]; mo = euFirst ? m[2] : m[1]; da = euFirst ? m[1] : m[2]; }
+      else if ((m = s.match(/([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})/))) { yr = m[3]; mo = String(MONTHS.indexOf(m[1].toLowerCase()) + 1); da = m[2]; }
+      else if ((m = s.match(/(\d{1,2})\s+([A-Za-z]{3})[a-z]*\.?,?\s+(\d{4})/))) { yr = m[3]; mo = String(MONTHS.indexOf(m[2].toLowerCase()) + 1); da = m[1]; }
+      else return false;
+      const [py, pm, pd] = p.iso.split('-');
+      return +yr === +py && +mo === +pm && +da === +pd;
+    }
+
+    function verify(f){
+      const q = findQuestion(f.title, f.kind !== 'select');
+      if (!q) return false;
+      if (f.kind === 'select') return selectedHas(q.box, f._picked || f.value, f.fuzzy);
+      const v = q.inputs.map(i => i.value || '').join(' ');
+      f._formVal = v.trim();
+      if (f.kind === 'text' || f.kind === 'link') return v.indexOf(f.value) >= 0;
+      const p = parts(f.appt);
+      return !!p && formDateMatches(v, p, /^DD/.test((q.inputs[0].placeholder || '').toUpperCase()));
+    }
+
+    // Stop auto-correcting a field as soon as a person clicks or types in it
+    let userTouchedPage = false;
+    function watchUser(){
+      ['mousedown', 'keydown', 'touchstart'].forEach(type => document.addEventListener(type, ev => {
+        if (!ev.isTrusted || (ev.target && ev.target.closest && ev.target.closest('#ctk-form-helper'))) return;
+        userTouchedPage = true;
+        state.forEach(s => {
+          if (s.userTouched || s.f.kind === 'select') return;
+          const q = findQuestion(s.f.title, true);
+          if (q && q.box.contains(ev.target)) s.userTouched = true;
+        });
+      }, true));
+    }
+
+    // ---------- panel ----------
+    const state = payload.fields.map(f => ({ f, status: displayValue(f) ? 'waiting' : 'missing', tries: 0 }));
+    const LABELS = {
+      waiting:  ['\u2026 Looking',            '#555'],
+      nomatch:  ['\u270B Not in list \u2014 pick manually', '#B45309'],
+      fixing:   ['\u21BB Auto-fixing\u2026',    '#0B4DA2'],
+      reloading:['\u21BB Reloading form\u2026', '#0B4DA2'],
+      ok:       ['\u2713 Filled',              '#0E7A0D'],
+      check:    ['\u26A0 Check / paste',       '#B45309'],
+      notfound: ['\u270B Fill manually',       '#B45309'],
+      missing:  ['Not found in Enable+',       '#B00020']
+    };
+    let panel = null;
+    function render(){
+      if (!document.body) return;
+      if (!panel) {
+        panel = document.createElement('div');
+        panel.id = 'sixx-form-helper';
+        panel.style.cssText = 'position:fixed;right:16px;bottom:16px;width:340px;max-height:70vh;overflow:auto;z-index:2147483647;background:#fff;border:2px solid #009612;border-radius:10px;box-shadow:0 12px 30px rgba(0,0,0,.3);font:13px/1.4 Tahoma,Verdana,Segoe UI,sans-serif;color:#111;';
+        document.body.appendChild(panel);
+      }
+      const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+      let html = '<div style="background:#009612;color:#fff;font-weight:900;padding:9px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+        + '<span>Toolkit ' + esc(payload.ver ? 'v' + payload.ver : '') + ' \u2014 ' + esc(payload.lead || 'from Enable+') + (payload.leadId ? ' (#' + esc(payload.leadId) + ')' : '') + '</span>'
+        + '<span><button data-act="refill" style="font:700 11px Tahoma,sans-serif;border:0;border-radius:5px;padding:4px 8px;cursor:pointer;background:#fff;color:#0E7A0D;">Fill again</button> '
+        + '<button data-act="close" style="font:900 13px Tahoma,sans-serif;border:0;background:transparent;color:#fff;cursor:pointer;">\u2715</button></span></div>';
+      state.forEach((s, i) => {
+        const [lbl, col] = LABELS[s.status] || LABELS.waiting;
+        const val = displayValue(s.f);
+        html += '<div style="padding:9px 12px;border-top:1px solid #e3e3e3;">'
+          + '<div style="display:flex;justify-content:space-between;gap:8px;"><b>' + esc(s.f.title) + '</b>'
+          + '<span style="color:' + col + ';font-weight:800;white-space:nowrap;">' + lbl + '</span></div>'
+          + (val ? '<div style="display:flex;gap:8px;align-items:center;margin-top:4px;">'
+                 + '<span style="flex:1;word-break:break-all;background:#F1F4DD;border:1px solid #cdd3b8;border-radius:5px;padding:4px 7px;">' + esc(val) + '</span>'
+                 + '<button data-copy="' + i + '" style="font:800 12px Tahoma,sans-serif;border:1px solid #0E7A0D;background:#0E7A0D;color:#fff;border-radius:5px;padding:5px 9px;cursor:pointer;">Copy</button></div>'
+                 : '')
+          + (s.f.note ? '<div style="margin-top:3px;font-size:11px;' + (/^\u26a0/.test(s.f.note) ? 'color:#B91C1C;font-weight:900;font-size:12px;background:#FEE2E2;border:1px solid #B91C1C;border-radius:5px;padding:5px 7px;' : 'color:#666;') + '">' + esc(s.f.note) + '</div>' : '')
+          + ((s.f.kind === 'date' || s.f.kind === 'datetime') && s.f._formVal !== undefined
+              ? '<div style="margin-top:3px;font-size:11px;color:' + (s.status === 'ok' ? '#0E7A0D' : '#B00020') + ';">Form shows: ' + esc(s.f._formVal || '(empty)')
+                + (s.userTouched ? ' \u2022 you edited this field, auto-fix paused' : '') + (s.autoFixes ? ' \u2022 auto-fixed ' + s.autoFixes + 'x' : '') + '</div>' : '')
+          + '</div>';
+      });
+      html += '<div style="padding:8px 12px;border-top:1px solid #e3e3e3;text-align:right;"><button data-act="details" style="font:700 11px Tahoma,sans-serif;border:1px solid #888;background:#f3f3f3;border-radius:5px;padding:4px 8px;cursor:pointer;">Copy support details</button></div>';
+      panel.innerHTML = html;
+      panel.querySelector('[data-act="close"]').onclick = () => { panel.remove(); panel = null; stopped = true; try { GM_setValue('sixx-form-payload-'+urlNonce, ''); } catch(e) {} };
+      panel.querySelector('[data-act="refill"]').onclick = () => { state.forEach(s => { if (s.status !== 'missing') { s.status = 'waiting'; s.tries = 0; s.autoFixes = 0; s.userTouched = false; } }); stopped = false; started = Date.now(); loop(); };
+      panel.querySelector('[data-act="details"]').onclick = (ev) => {
+        const lines = ['Toolkit v' + (payload.ver || '?') + ' | Lead: ' + (payload.lead || '?') + ' #' + (payload.leadId || '?') + ' | Form: ' + token,
+          ...state.map(s => s.f.title + ' -> toolkit: ' + (displayValue(s.f) || '(none)') + ' | form shows: ' + (s.f._formVal === undefined ? '(not read)' : (s.f._formVal || '(empty)')) + ' | ' + s.status + (s.f.note ? ' | ' + s.f.note : '')),
+          payload.debug || ''];
+        try { navigator.clipboard.writeText(lines.join('\n')); } catch(e) {}
+        ev.target.textContent = '\u2713 Copied \u2014 paste it to Claude'; setTimeout(() => { ev.target.textContent = 'Copy support details'; }, 2500);
+      };
+      panel.querySelectorAll('[data-copy]').forEach(b => b.onclick = () => {
+        const v = displayValue(state[+b.dataset.copy].f);
+        try { navigator.clipboard.writeText(v); } catch(e) {}
+        b.textContent = '\u2713 Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1200);
+      });
+    }
+
+    // ---------- fill loop ----------
+    // Dates: up to 4 different entry methods, then watched for 90s and re-fixed if they change,
+    // then (only if nobody has touched the form) ONE automatic reload. Text/dropdowns: 2 tries.
+    const MAX_TRIES = f => (f.kind === 'date' || f.kind === 'datetime') ? DATE_STRATEGIES.length : 2;
+    const RELOAD_KEY = 'sixx_form_reload_' + token + '_' + (payload.ts || 0);
+    let started = Date.now(), stopped = false, timer = null, watchdog = null;
+    function loop(){
+      clearTimeout(timer);
+      if (stopped) return;
+      let pending = false;
+      state.forEach(s => {
+        if (s.status === 'ok' || s.status === 'missing' || s.status === 'check' || s.status === 'nomatch' || s.busy || s.userTouched) return;
+        if (userTouchedPage && s.tries > 0) { s.status = verify(s.f) ? 'ok' : 'check'; return; }   // person is working the form — hands off
+        if (s.tries >= MAX_TRIES(s.f)) { s.status = 'check'; return; }
+        const r = tryFill(s.f, s.tries);
+        if (r === 'notfound') { s.status = 'notfound'; pending = true; return; }
+        s.tries++; s.busy = true; pending = true;
+        if (s.tries > 1) s.status = 'fixing';
+        setTimeout(() => { s.busy = false; s.status = verify(s.f) ? 'ok' : s.f._nomatch ? 'nomatch' : (s.tries >= MAX_TRIES(s.f) ? 'check' : 'fixing'); render(); },
+                   s.f.kind === 'select' ? 1200 : 900);
+      });
+      render();
+      if (pending && Date.now() - started < 30000) { timer = setTimeout(loop, 1500); return; }
+      afterFill();
+    }
+    function afterFill(){
+      const badDates = state.filter(s => (s.f.kind === 'date' || s.f.kind === 'datetime') && s.status === 'check' && !s.userTouched);
+      let reloaded = false;
+      try { reloaded = sessionStorage.getItem(RELOAD_KEY) === '1'; } catch(e) {}
+      if (badDates.length && !userTouchedPage && !reloaded) {
+        try { sessionStorage.setItem(RELOAD_KEY, '1'); } catch(e) {}
+        console.log('[CTK helper] date still wrong after all methods — reloading the form once');
+        state.forEach(s => { if (badDates.includes(s)) s.status = 'reloading'; }); render();
+        setTimeout(() => location.reload(), 800);
+        return;
+      }
+      startWatchdog();
+    }
+    // Keep checking the dates for 90s; if one flips to a wrong date, put the right one back (max 3 times)
+    function startWatchdog(){
+      if (watchdog) return;
+      const until = Date.now() + 90000;
+      watchdog = setInterval(() => {
+        if (stopped || userTouchedPage || Date.now() > until) { clearInterval(watchdog); watchdog = null; return; }
+        state.forEach(s => {
+          if (s.status !== 'ok' || s.userTouched || s.busy || !(s.f.kind === 'date' || s.f.kind === 'datetime')) return;
+          if (verify(s.f)) return;
+          if ((s.autoFixes || 0) >= 3) { s.status = 'check'; render(); return; }
+          s.autoFixes = (s.autoFixes || 0) + 1; s.status = 'fixing'; s.busy = true; render();
+          tryFill(s.f, s.autoFixes % DATE_STRATEGIES.length);
+          setTimeout(() => { s.busy = false; s.status = verify(s.f) ? 'ok' : 'fixing'; render(); }, 900);
+        });
+      }, 1500);
+    }
+    function startWhenReady(){
+      if (!document.body) { setTimeout(startWhenReady, 200); return; }
+      watchUser();
+      render();
+      setTimeout(loop, 800);
+    }
+    startWhenReady();
+  }
+  }
+
+const CTK_DUP = { DAYS: 30, MAX_BLOCKS: 12, NO_DATE_BLOCKS: 7, CACHE_MIN: 15, KEY: 'sixx_toolkit_calendar_v1', LOCK: 'sixx_toolkit_calendar_lock' };
+
+const CTK_DUP_LEAD_HREF = /\/Lead(?:\.aspx)?\/?\?(?:[^#]*&)?(?:L|LeadID)=(\d+)/i;
+
+const CTK_DUP_NOT_NAME  = /^(comments?|lead disposition|disposition|history|notes?|edit|view|open|details?|confirmed|unconfirmed|demo no sale|no demo|sale|cancell?ed(?: sale)?|see .*)$/i;
+
+const CTK_DUP_RIDE = /ride\s*-?\s*along/i;
+
+let ctkDupRanFor = '', ctkDupBusy = false;
+
+function ctkDupGet(k, d){ try { return (typeof GM_getValue === 'function') ? GM_getValue(k, d) : d; } catch(e) { return d; } }
+
+function ctkDupSet(k, v){ try { if (typeof GM_setValue === 'function') GM_setValue(k, v); } catch(e) {} }
+
+function ctkDupSleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+async function ctkDupUntil(fn, ms){ const end = Date.now() + ms; while (Date.now() < end) { try { if (fn()) return true; } catch(e) {} await ctkDupSleep(200); } return false; }
+
+function ctkDupIsoPlus(iso, n){ const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+
+function ctkDupMD(iso){ const p = String(iso || '').split('-'); return p.length === 3 ? (+p[1]) + '/' + (+p[2]) : ''; }
+
+const CTK_DUP_XMARK = 'CTKXMARK';
+
+function ctkDupMarkX(doc){
+    let n = 0;
+    try {
+      const FW = doc.defaultView;
+      const cs = (el, p) => { try { return FW.getComputedStyle(el, p || null); } catch(e) { return null; } };
+      const XCHARS = /^[xX\u2715\u2716\u2717\u2718\u00d7\u274c\u274e]$/;
+      const X_NAME = /(^|[\/_\-.\s])(x|xx|x\d|cross|crossed|cancel+ed|cancel|void|voided|deleted?|removed?|(green|black|blk|grn|gr|bl|red)[_-]?x|x[_-]?(green|black|grn|blk|mark|icon|out))([\/_\-.\s]|$)/i;
+      const RIDE = /ride/i;
+      const smallBlock = el => { const t = (el.textContent || '').replace(/\s+/g, ' ').trim(); return t.length > 0 && t.length <= 400; };
+      const blockOf = el => { let b = el; for (let k = 0; k < 4 && b && b.parentElement && !smallBlock(b); k++) b = b.parentElement; return b && smallBlock(b) ? b : el.parentElement; };
+      const mark = blk => {
+        if (!blk || blk.getAttribute('data-ctk-x')) return;
+        blk.setAttribute('data-ctk-x', '1');
+        const m = doc.createElement('span'); m.setAttribute('data-ctk-xm', '1'); m.style.cssText = 'font-size:1px;opacity:0;';
+        m.textContent = CTK_DUP_XMARK + ' ';
+        blk.insertBefore(m, blk.firstChild);
+        n++;
+      };
+      // 1) the big see-through X: a background picture on the block (or its ::before / ::after)
+      doc.querySelectorAll('div, td, span, table, p, li, font, a, center').forEach(el => {
+        if (el.getAttribute('data-ctk-x') || !smallBlock(el)) return;
+        for (const p of [null, '::before', '::after']) {
+          const s = cs(el, p); if (!s) continue;
+          const bg = String(s.backgroundImage || '');
+          if (/url\(/i.test(bg) && !RIDE.test(bg)) { mark(el); return; }
+        }
+      });
+      // 2) a picture of an X inside / over the block
+      doc.querySelectorAll('img, input[type=image]').forEach(img => {
+        const name = [img.getAttribute('src'), img.getAttribute('alt'), img.getAttribute('title')].filter(Boolean).join(' ');
+        if (RIDE.test(name) || img.getAttribute('data-ctk-ra')) return;
+        const big = Math.max(img.offsetWidth || 0, img.width || 0, img.naturalWidth || 0) >= 30;
+        if (X_NAME.test(name) || big) mark(blockOf(img));
+      });
+      // 3) an X character or an X icon class/tooltip
+      doc.querySelectorAll('span, font, b, i, strong, div, em, label, svg').forEach(el => {
+        if (el.getAttribute('data-ctk-xm')) return;
+        const own = Array.from(el.childNodes).filter(c => c.nodeType === 3).map(c => c.nodeValue).join('').trim();
+        const tip = (el.getAttribute('title') || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+        let hit = (own && XCHARS.test(own) && el.children.length === 0) ||
+                  (/\b(x|cross|cancel+ed|void|deleted)\b/i.test(tip) && (el.textContent || '').trim().length <= 2);
+        if (!hit) for (const p of ['::before', '::after']) {
+          const s = cs(el, p); const c = s ? String(s.content || '').replace(/["']/g, '').trim() : '';
+          if (c && XCHARS.test(c)) { hit = true; break; }
+        }
+        if (hit) mark(blockOf(el));
+      });
+    } catch(e) { console.warn('[CTK] X-mark scan error:', e); }
+    return n;
+  }
+
+function ctkDupIdsOn(doc){
+    const all = [];
+    doc.querySelectorAll('a[href]').forEach(a => {
+      const m = a.href.match(CTK_DUP_LEAD_HREF); if (!m) return;
+      const t = (a.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!t || !/[a-z]/i.test(t) || CTK_DUP_NOT_NAME.test(t)) return;
+      all.push({ a, id: m[1] });
+    });
+    const names = new Set(all.map(x => x.a)), out = {};
+    all.forEach(x => {
+      let txt = '';
+      try {
+        const tw = doc.createTreeWalker(doc.body, 4); tw.currentNode = x.a; let n;
+        while ((n = tw.nextNode()) && txt.length < 260) {
+          if (x.a.contains(n)) continue;
+          const pa = n.parentElement && n.parentElement.closest('a');
+          if (pa && names.has(pa)) break;
+          if (n.nodeValue.indexOf(CTK_DUP_XMARK) >= 0) break;            // next block is an X'd one
+          txt += ' ' + n.nodeValue;
+        }
+      } catch(e) {}
+      if (x.a.closest('[data-ctk-x]')) return;                           // this block has an X over it
+      let pre = '';
+      try { let p = x.a.previousSibling, k = 0; while (p && k < 3 && pre.length < 40) { pre = (p.textContent || '') + pre; p = p.previousSibling; k++; } } catch(e) {}
+      if (!CTK_DUP_RIDE.test(txt) && txt.indexOf(CTK_DUP_XMARK) < 0 && pre.indexOf(CTK_DUP_XMARK) < 0) out[x.id] = (out[x.id] || 0) + 1;
+    });
+    return out;
+  }
+
+function ctkDupCount(entry, leadName, leadId){
+    const tok = nameTokens(leadName), hits = [];
+    let byId = 0, xed = 0;
+    (entry.blocks || []).forEach(b => {
+      if (leadId) byId += (b.ids && b.ids[leadId]) || 0;
+      if (!tok.length) return;
+      const lines = b.lines || [];
+      for (let i = 0; i < lines.length; i++) {
+        if (!isLeadLine(lines[i], tok)) continue;
+        const win = [];
+        let times = 0;
+        for (let j = i + 1; j < lines.length && win.length < 10; j++) {
+          if (isLeadLine(lines[j], tok)) break;
+          if (lines[j].indexOf(CTK_DUP_XMARK) >= 0) break;                 // an X'd block starts here (the mark is always at a block's start)
+          const isTime = CAL_TIME_RE.test(lines[j]) || (/\b\d{1,2}:\d{2}\s*[AaPp]\.?[Mm]\b/.test(lines[j]) && lines[j].length <= 25 && !CAL_SETDATE_RE.test(lines[j]));
+          if (isTime && ++times > 1) break;                       // next customer's block started
+          win.push(lines[j]);
+          if (/^@/.test(lines[j])) break;
+        }
+        const tl = win.find(l => CAL_TIME_RE.test(l) || (/\b\d{1,2}:\d{2}\s*[AaPp]\.?[Mm]\b/.test(l) && l.length <= 25 && !CAL_SETDATE_RE.test(l)));
+        if (!tl) continue;
+        if (win.slice(0, 6).some(l => CTK_DUP_RIDE.test(l))) continue;          // ridealong block
+        const xAbove = i > 0 && lines[i - 1].indexOf(CTK_DUP_XMARK) >= 0 && lines[i - 1].replace(new RegExp(CTK_DUP_XMARK, 'g'), '').trim().length <= 3;
+        if (lines[i].indexOf(CTK_DUP_XMARK) >= 0 || xAbove) { xed++; continue; }   // X'd block
+        hits.push({ time: normTime(tl), week: b.dates && b.dates.length ? ctkDupMD(b.dates[0]) + '\u2013' + ctkDupMD(b.dates[b.dates.length - 1]) : '' });
+      }
+    });
+    return { count: Math.max(hits.length, byId), hits, byId, xed };
+  }
+
+async function ctkDupScan(code, terrVal, onBlock){
+    let frame = null, loads = 0, lastLoad = 0, acted = 0, origS = '', origT = '';
+    const W = () => { try { return frame.contentWindow; } catch(e) { return null; } };
+    const D = () => { try { return frame.contentDocument; } catch(e) { return null; } };
+    const cmb = id => { try { const w = W(); return w && w.$find ? w.$find('ctl00_MainContentRoot_' + id) : null; } catch(e) { return null; } };
+    const updating = () => { try { const P = W().Sys.WebForms.PageRequestManager; return !!(P && P.getInstance().get_isInAsyncPostBack()); } catch(e) { return false; } };
+    const settled = () => { const d = D(); return !!(loads && d && d.body && d.readyState === 'complete' && Date.now() - lastLoad > 700 && Date.now() - acted > 800 && !updating()); };
+    const val = id => { const c = cmb(id); return c ? String(c.get_value()) : ''; };
+    const pick = async (id, v) => { const c = cmb(id), it = c && c.findItemByValue(v); if (!it) return false; acted = Date.now(); it.select();
+                                    return ctkDupUntil(() => settled() && val(id) === v, 20000); };
+    const blockKey = d => { const vd = calViewDates(d).sort(); return vd.length ? vd.join() : 'x' + (d.body.textContent || '').length; };
+    const out = {};
+    try {
+      frame = document.createElement('iframe');
+      frame.id = 'ctk-dup-frame';
+      frame.name = 'ctk-cal-frame';                                              // the toolkit doesn't start inside this frame
+      frame.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms');
+      frame.style.cssText = 'position:fixed;left:-12000px;top:0;width:1400px;height:900px;opacity:0;pointer-events:none;border:0;';
+      frame.onload = () => { loads++; lastLoad = Date.now(); };
+      frame.src = CALENDAR_URL + '#ctk-dup';
+      document.body.appendChild(frame);
+      if (!(await ctkDupUntil(() => settled() && cmb('radcmbStores'), 45000))) throw new Error('calendar took too long to load');
+      origS = val('radcmbStores'); origT = val('radcmbTerritories');
+      if (origS !== code && !(await pick('radcmbStores', code))) throw new Error('couldn\u2019t switch the calendar to store ' + code);
+
+      const T = cmb('radcmbTerritories');
+      const terrs = T ? T.get_items().toArray().map(i => String(i.get_value())).filter(v => v && v !== '0') : [];
+      const targets = !terrs.length ? [''] : (terrVal && terrs.includes(String(terrVal))) ? [String(terrVal)] : terrs;
+      const today = todayISO(), limit = ctkDupIsoPlus(today, CTK_DUP.DAYS);
+
+      for (const t of targets) {
+        if (t && val('radcmbTerritories') !== t && !(await pick('radcmbTerritories', t))) continue;
+        // start on the block that has today in it
+        const vd0 = calViewDates(D());
+        if (vd0.length && !vd0.includes(today)) {
+          const k = blockKey(D()), cur = Array.from(D().querySelectorAll('a, input[type=submit], button')).find(x => /current\s*block/i.test(x.textContent || x.value || ''));
+          if (cur) { acted = Date.now(); cur.click(); await ctkDupUntil(() => settled() && blockKey(D()) !== k, 20000); }
+        }
+        const entry = { at: Date.now(), code, terr: t, blocks: [], through: '' }, seen = new Set();
+        while (entry.blocks.length < CTK_DUP.MAX_BLOCKS) {
+          const d = D(), k = blockKey(d);
+          if (seen.has(k)) break;
+          seen.add(k);
+          try { markRideAlongs(d); } catch(e) {}
+          const xmarks = ctkDupMarkX(d);
+          const dates = calViewDates(d).sort();
+          const lines = String(d.body.innerText || '').split(/\r?\n/).map(s => s.replace(/\u00a0/g, ' ').trim()).filter(Boolean);
+          entry.blocks.push({ dates, lines, ids: ctkDupIdsOn(d), xmarks });
+          if (dates.length) entry.through = dates[dates.length - 1];
+          try { onBlock && onBlock(entry); } catch(e) {}
+          if (dates.length ? entry.through >= limit : entry.blocks.length >= CTK_DUP.NO_DATE_BLOCKS) break;
+          if (!clickCalendarNav(d, 'next')) break;
+          acted = Date.now();
+          if (!(await ctkDupUntil(() => settled() && blockKey(D()) !== k, 30000))) break;
+        }
+        out[code + '|' + t] = entry;
+        // put the calendar back on the current block
+        const cur = Array.from(D().querySelectorAll('a, input[type=submit], button')).find(x => /current\s*block/i.test(x.textContent || x.value || ''));
+        if (cur && entry.blocks.length > 1) { const k = blockKey(D()); acted = Date.now(); cur.click(); await ctkDupUntil(() => settled() && blockKey(D()) !== k, 20000); }
+      }
+    } finally {
+      try {                                                                     // never leave the store / territory switched
+        if (origS && val('radcmbStores') !== origS) await pick('radcmbStores', origS);
+        if (origT && origT !== '0' && val('radcmbTerritories') !== origT) await pick('radcmbTerritories', origT);
+      } catch(e) {}
+      try { frame && frame.remove(); } catch(e) {}
+    }
+    return out;
+  }
+
+let CTK_DUP_STATE = null;
+
+function ctkDupGlitchState(leadId, info, entry, partial){
+    const where = info.hits.length ? info.hits.map(h => h.time + (h.week ? ' (' + h.week + ')' : '')).join(' \u2022 ') : 'same Lead ID listed ' + info.count + '\u00d7';
+    return { leadId, kind: info.byId>1?'glitch':'review', text: '\u26a0 CHECK \u2014 POSSIBLE GLITCH: this lead is on the calendar ' + info.count + '\u00d7' + (partial ? '' : ' in the next ' + CTK_DUP.DAYS + ' days'),
+             sub: where + (partial ? ' \u2014 still checking later blocks' : ' \u2014 checked ' + new Date(entry.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) };
+  }
+
+async function ctkDupLeadCheck(storeName, leadId, leadName, terr, mode){
+    mode = mode || 'full';
+    try {
+      const code = ctkOp().CODES[storeName];
+      if (!code || !leadName) { if (mode === 'full') console.warn('[CTK] Duplicate check skipped:', { storeName, leadId, leadName }); return; }
+      if (ctkDupLeadCheck['ran_' + mode] === leadId + '|' + leadName) return;
+      ctkDupLeadCheck['ran_' + mode] = leadId + '|' + leadName;
+      terr = terr || (leadId ? ctkDupGet('ctk_lead_terr_' + leadId, '') : '') || '';
+      const lookup = maxMin => {
+        const all = ctkDupGet(CTK_DUP.KEY, {}) || {};
+        const keys = Object.keys(all).filter(k => k.split('|')[0] === code && all[k] && Date.now() - all[k].at < maxMin * 60000 && (!terr || k === code + '|' + terr || k === code + '|'));
+        return keys.length ? keys.map(k => all[k]) : null;
+      };
+      const evaluate = entries => entries.map(e => ({ e, info: ctkDupCount(e, leadName, leadId) })).sort((a, b) => b.info.count - a.info.count)[0];
+      const stillHere = () => { try { return !currentLeadId() || currentLeadId() === leadId; } catch(e) { return true; } };
+      const show = (best, partial) => {
+        if (!stillHere()) return;
+        try { window.CTK_DUP_DEBUG = { leadName, leadId, store: code, territory: best.e.terr, through: best.e.through, blocks: best.e.blocks.length,
+                                      found: best.info, firstBlockSample: ((best.e.blocks[0] || {}).lines || []).slice(0, 60) }; } catch(e) {}
+        if (best.info.count > 1) ctkDupSetState(ctkDupGlitchState(leadId, best.info, best.e, partial));
+        else if (!partial && !(CTK_DUP_STATE && CTK_DUP_STATE.kind === 'glitch' && CTK_DUP_STATE.leadId === leadId))
+          ctkDupSetState({ leadId, kind: 'clear', text: 'No repeat seen in scanned calendar blocks · through ' + ctkDupMD(best.e.through) + (best.e.through < ctkDupIsoPlus(todayISO(), CTK_DUP.DAYS) ? ' · incomplete coverage' : '') }, 5000);
+      };
+
+      if (mode === 'quick') {
+        const saved = lookup(60);
+        if (saved) { const best = evaluate(saved); if (best.info.count > 1) show(best, false); }
+        return;
+      }
+
+      let entries = lookup(CTK_DUP.CACHE_MIN);
+      if (entries) { show(evaluate(entries), false); return; }
+      if (!(CTK_DUP_STATE && CTK_DUP_STATE.kind === 'glitch' && CTK_DUP_STATE.leadId === leadId))
+        ctkDupSetState({ leadId, kind: 'checking', text: '\ud83d\udd0e Checking the calendar for duplicates of this lead\u2026' });
+
+      const lock = ctkDupGet(CTK_DUP.LOCK, null);
+      if (lock && Date.now() - lock.at < 180000) { await ctkDupUntil(() => !!lookup(CTK_DUP.CACHE_MIN), 180000); entries = lookup(CTK_DUP.CACHE_MIN); }
+      if (!entries) {
+        if (ctkDupBusy) return;
+        ctkDupBusy = true;
+        ctkDupSet(CTK_DUP.LOCK, { at: Date.now(), code });
+        try {
+          // flag it as soon as the second copy is seen, without waiting for the rest of the blocks
+          const got = await ctkDupScan(code, terr, entry => { const info = ctkDupCount(entry, leadName, leadId); if (info.count > 1) show({ e: entry, info }, true); });
+          const all = ctkDupGet(CTK_DUP.KEY, {}) || {};
+          Object.keys(all).forEach(k => { if (!all[k] || Date.now() - all[k].at > 3600000) delete all[k]; });
+          Object.assign(all, got);
+          ctkDupSet(CTK_DUP.KEY, all);
+        } catch(err) {
+          console.warn('[CTK] Duplicate check error:', err);
+          if (stillHere() && !(CTK_DUP_STATE && CTK_DUP_STATE.kind === 'glitch')) ctkDupSetState({ leadId, kind: 'error', text: 'Duplicate check couldn\u2019t read the calendar: ' + (err.message || err) }, 10000);
+          return;
+        } finally { ctkDupBusy = false; ctkDupSet(CTK_DUP.LOCK, null); }
+        entries = lookup(CTK_DUP.CACHE_MIN);
+      }
+      if (!entries) { ctkDupSetState(null); console.warn('[CTK] Duplicate check: calendar not read for store ' + code); return; }
+      const best = evaluate(entries);
+      console.log('[CTK] Duplicate check:', leadName, '#' + leadId, '| store', code, '| territory', best.e.terr || '(one)', '| through', best.e.through, '|', best.info);
+      show(best, false);
+    } catch(e) { console.warn('[CTK] Duplicate check error:', e); }
+  }
+return {handlers:{showPullUpForm,showOBForm,showCancelSaveForm,showCancelledLeadForm,showApptResultChangeForm,showRepToResultForm,showBadLeadsForm,showGlitchLeadsForm,showApptCreditForm,showOOTForm},helper:ctkMondayFormHelper,check:ctkDupLeadCheck,store:leadStore,count:ctkDupCount,ids:ctkDupIdsOn,markX:ctkDupMarkX,openForm};
+}
+  // END TOOLKIT FORMS AND CALENDAR
   function preservationCheck(current){
     const line=clean(current.cityLine),region=clean(current.region);
+    if(/^Savannah\s*,?\s+(?:GA|Georgia)\b/i.test(line))return {kind:'sav',title:'Savannah historic check',message:'Check local and National Register district boundaries.',url:'https://www.sagis.org/?page=SAGIS-Viewer-1_6',guidance:'Review any historic or boundary warning with a leader before confirming. A map result does not establish project eligibility.',source:'https://gist.github.com/ConfirmationMGR/44649451ce5d130294955068059036d5'};
     const sf=/^San\s+Francisco(?:\s*,?\s+CA|\s*,\s*California)\b/i.test(line);
     if(sf)return {kind:'sf',title:'SF classification check',message:'Check every San Francisco city property in PIM before confirming.',url:'https://sfplanninggis.org/pim/?search='+encodeURIComponent(current.street)+'&tab=Historic%20Preservation',guidance:'Class A: use SF Class A - Follow Up first. Ask original vs replaced vinyl/aluminum and street visibility. Record class, material and visibility in Yellow Box. Do not remove a Class A lead without asking about the windows. Unclear original/non-visible cases need leader review.',source:'https://confirmdailycalender.netlify.app/sf-class-a-properties'};
     const city=line.match(/^(Bronx|Manhattan|New York(?: City)?|Queens|Brooklyn)(?:\s*,?\s+NY|\s*,\s*New York)\b/i)?.[1]?.toLowerCase();
@@ -1633,7 +3707,725 @@
     const market=nj&&!li?'NJ':li&&!nj?'LI':'Confirm assigned region';
     return {kind:'ny',title:'NY historic check · '+market,message:applicable?'Check individual-landmark and historic-district status before confirming.':'City/assigned region differs from saved wiki scope. Verify the assigned market with a leader.',url:'https://experience.arcgis.com/experience/fa1bcaad31374a88839da3f0166e640a/page/Page',guidance:market==='NJ'?'Saved NJ wiki: if historic, discuss no street-facing replacement and no all-wood product; document agreement. Historic-district previous-sale exception requires verifying history and scope.':market==='LI'?'Saved LI wiki: historic/landmark properties need customer contact and Andersen referral. Previous sale: ask a coach first. Follow the wiki contact, disposition and quarantine process.':'Bronx may belong to NJ or LI. Check the assigned sales region before applying policy. Do not infer regional policy from postal code.',source:'https://confirmdailycalender.netlify.app/confirm-wiki'};
   }
+  // BEGIN COMPANY HISTORIC ENGINE
+  // Adapted from ConfirmationMGR Historic Check 2.1; original authorship retained.
+  // https://gist.github.com/ConfirmationMGR/44649451ce5d130294955068059036d5
+  function createCompanyHistoricEngine(){
+  // ---------- Sources ----------
+  // SF:  SF Planning "Historic Resources" by parcel (same category as the Property Information Map)
+  // NYC: City Planning GeoSearch (address -> point + BBL), LPC map layers (historic districts,
+  //      individual landmarks, scenic landmarks), plus PLUTO / LPC tax-lot records
+  // DataSF moved from data.sfgov.org to data.sf.gov in 2026; the old host only redirects.
+  const SF_HOSTS = ['https://data.sf.gov', 'https://data.sfgov.org'];
+  const SF_DATASET = '3tsw-4idn';
+  const CENSUS_GEO = 'https://geocoding.geo.census.gov/geocoder/locations/onelineaddress';
+  // NYC Landmarks Preservation Commission map — the script reads its layers straight from this map
+  const LPC_EXPERIENCE = 'fa1bcaad31374a88839da3f0166e640a';
+  const LPC_MAP_URL = 'https://experience.arcgis.com/experience/fa1bcaad31374a88839da3f0166e640a/page/Page';
+  const AGOL_ITEMS = 'https://www.arcgis.com/sharing/rest/content/items/';
+  // Savannah: SAGIS historic layers (same data as the SAGIS Viewer)
+  const SAV_MAP = 'https://pub.sagis.org/arcgis/rest/services/OpenData/Historic/MapServer';
+  const SAGIS_VIEWER = 'https://www.sagis.org/?page=SAGIS-Viewer-1_6';
+  const NYC_GEO = 'https://geosearch.planninglabs.nyc/v2/search';
+  const NYC_PLUTO = 'https://data.cityofnewyork.us/resource/64uk-42ks.json';
+  const NYC_LPC = 'https://data.cityofnewyork.us/resource/buis-pvji.json';
+
+  const clean = s => String(s == null ? '' : s).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const esc = s => clean(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // ---------- HTTP ----------
+  // Tries Tampermonkey's request first; if that's blocked (extension site access, @connect,
+  // a work firewall on the extension, etc.) it retries as a normal browser request.
+  const hostOf = u => { try { return new URL(u).host; } catch (e) { return 'the data site'; } };
+  function gmJSON(url) {
+    return new Promise((resolve, reject) => {
+      if (typeof GM_xmlhttpRequest !== 'function') return reject(Object.assign(new Error('Tampermonkey request unavailable'), { net: true }));
+      GM_xmlhttpRequest({
+        method: 'GET', url, timeout: 15000,
+        headers: { Accept: 'application/json' },
+        onload: r => {
+          if (r.status === 0) return reject(Object.assign(new Error('Blocked'), { net: true }));
+          if (r.status < 200 || r.status >= 300) return reject(new Error(`HTTP ${r.status} from ${hostOf(url)}`));
+          try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error(`Unreadable reply from ${hostOf(r.finalUrl || url)}`)); }
+        },
+        onerror: r => reject(Object.assign(new Error(clean(r && r.error) || 'Network error'), { net: true })),
+        ontimeout: () => reject(Object.assign(new Error('Timed out'), { net: true })),
+      });
+    });
+  }
+  async function fetchJSON(url) {
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const t = ctl && setTimeout(() => ctl.abort(), 15000);
+    try {
+      const r = await fetch(url, { headers: { Accept: 'application/json' }, credentials: 'omit', signal: ctl && ctl.signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status} from ${hostOf(url)}`);
+      return await r.json();
+    } finally { if (t) clearTimeout(t); }
+  }
+  async function getJSON(url) {
+    const endpoint=new URL(url);
+    if(endpoint.protocol!=='https:'||!(/(^|\.)arcgis\.com$/.test(endpoint.hostname)||['data.sf.gov','data.sfgov.org','data.cityofnewyork.us','geosearch.planninglabs.nyc','geocoding.geo.census.gov','pub.sagis.org'].includes(endpoint.hostname)))throw Error('Unexpected historic data host');
+    try {
+      return await gmJSON(url);
+    } catch (e) {
+      if (!e.net) throw e;
+      try { return await fetchJSON(url); }
+      catch (e2) {
+        const why = /HTTP \d/.test(e2.message) ? e2.message : `${hostOf(url)} couldn't be reached (${e.message})`;
+        console.warn('[Historic check]', url, e, e2);
+        throw new Error(why);
+      }
+    }
+  }
+  const qs = o => Object.entries(o).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
+
+  // ---------- Which market is this lead in? ----------
+  const OTHER_STATE_RE = /\b(NJ|CT|PA|GA|TN|OH|IN|KY|NEW JERSEY|CONNECTICUT|PENNSYLVANIA|GEORGIA|TENNESSEE|OHIO|INDIANA|ONTARIO|ON)\b/;
+  function detectMarket(csz) {
+    const s = clean(csz).toUpperCase().replace(/\./g, '');
+    const zip = (s.match(/\b(\d{5})(?:-\d{4})?\b/) || [])[1] || '';
+    // Savannah, GA
+    if (/\bSAVANNAH\b/.test(s) && !/\b(NY|CA|NEW YORK|CALIFORNIA)\b/.test(s)) return { market: 'SAV', label: 'Savannah', zip };
+    if (/\b(GA|GEORGIA)\b/.test(s) && /^314(0\d|1\d)$/.test(zip)) return { market: 'SAV', label: 'Savannah', zip };
+    // San Francisco
+    if (/\bSAN FRANCISCO\b/.test(s) && !OTHER_STATE_RE.test(s)) return { market: 'SF', zip };
+    if (/^941[0-8]\d$/.test(zip) && /\b(CA|CALIFORNIA)\b/.test(s)) return { market: 'SF', zip };
+    // NYC by zip: 104xx = Bronx, 100xx-102xx = Manhattan (these zips only exist in NY)
+    if (/^104\d\d$/.test(zip)) return { market: 'NYC', borough: 'Bronx', zip };
+    if (/^10[0-2]\d\d$/.test(zip)) return { market: 'NYC', borough: 'Manhattan', zip };
+    if (/^112\d\d$/.test(zip)) return { market: 'NYC', borough: 'Brooklyn', zip };
+    if (OTHER_STATE_RE.test(s.replace(/\bNEW YORK\b/g, ''))) return null;
+    // NYC by city name (state spelled out, missing, or zip missing)
+    if (/\bBRONX\b/.test(s)) return { market: 'NYC', borough: 'Bronx', zip };
+    if (/\bBROOKLYN\b/.test(s)) return { market: 'NYC', borough: 'Brooklyn', zip };
+    if (/\bMANHATTAN\b/.test(s)) return { market: 'NYC', borough: 'Manhattan', zip };
+    if (/\b(NEW YORK|NYC)\b/.test(s) && !zip) return { market: 'NYC', borough: 'Manhattan', zip };
+    return null;
+  }
+
+  // ---------- Read the lead's address from the page ----------
+  function isVisible(el) {
+    if (!el) return false;
+    if (el.offsetWidth || el.offsetHeight) return true;
+    return !!(el.getClientRects && el.getClientRects().length);
+  }
+  function firstVisibleText(selectors) {
+    for (const sel of selectors) {
+      let els = [];
+      try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+      for (const el of els) {
+        if (!isVisible(el)) continue;
+        const t = clean(el.innerText || el.textContent);
+        if (t.length > 3) return t;
+      }
+    }
+    return '';
+  }
+  const TARGET_CITY_RE = /\b(SAN FRANCISCO|BRONX|BROOKLYN|NEW YORK|MANHATTAN|NYC|SAVANNAH)\b/i;
+  const STREET_RE = /^\d{1,6}(?:-\d{1,4})?[A-Za-z]?\s+\S.{2,}$/;
+  const UNIT_RE = /^(APT|APARTMENT|UNIT|STE|SUITE|FL|FLOOR|#|BLDG|RM|PH)\b/i;
+  const CITY_SPLIT_RE = /^(.*?\d.*?)[,\s]+((?:SAN FRANCISCO|BRONX|BROOKLYN|NEW YORK|MANHATTAN|NYC|SAVANNAH)\b.*)$/i;
+
+  function splitCombined(line) {
+    // "123 Main St, San Francisco, CA 94110"  /  "235 W 102nd St Apt 4 New York NY 10025"
+    const t = clean(line);
+    let m = t.match(/^(.+?),\s*([A-Za-z .'-]+,?\s+(?:[A-Za-z]{2}|New York|California)\s*,?\s*\d{5}(?:-\d{4})?)$/i);
+    if (m && STREET_RE.test(clean(m[1]))) return { street: clean(m[1]), csz: clean(m[2]) };
+    m = t.match(CITY_SPLIT_RE);
+    if (m && STREET_RE.test(clean(m[1]))) return { street: clean(m[1].replace(/,\s*$/, '')), csz: clean(m[2]) };
+    return null;
+  }
+  function firstVisibleEl(selectors) {
+    for (const sel of selectors) {
+      let els = [];
+      try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+      for (const el of els) if (isVisible(el) && clean(el.innerText || el.textContent).length > 3) return el;
+    }
+    return null;
+  }
+  const textOf = el => String((el && (el.innerText || el.textContent)) || '');
+
+  function readLeadAddress() {
+    const streetEl = firstVisibleEl(['.lead-attribute.address', '[data-address]', '#leadaddress', '.leadaddress', '.lead-detail-address', '.lead-info-address']);
+    const cszEl = firstVisibleEl(['.lead-attribute.city-state-zip', '[data-city-state-zip]', '#leadcitystatezip', '.leadcitystatezip', '.lead-detail-city', '.lead-info-city']);
+    let street = clean(textOf(streetEl));
+    let csz = clean(textOf(cszEl));
+    if (street) {
+      const c = splitCombined(street);
+      if (c && (!csz || TARGET_CITY_RE.test(c.csz))) return c;
+      // City / state / zip can be split across elements: read the rest of the address block
+      if (!/\d{5}/.test(csz)) {
+        const block = streetEl.parentElement && streetEl.parentElement.parentElement;
+        for (const box of [streetEl.parentElement, block]) {
+          if (!box) continue;
+          const lines = textOf(box).split(/\r?\n/).map(clean).filter(Boolean);
+          const i = lines.findIndex(l => l.includes(street));
+          const tail = lines.slice(i + 1, i + 4).filter(l => !UNIT_RE.test(l)).join(' ');
+          if (/\d{5}|\b(NY|CA|GA|New York|Georgia)\b/i.test(tail)) { csz = clean(csz + ' ' + tail); break; }
+        }
+      }
+      if (csz) return { street, csz };
+    }
+
+    // Fallback: scan the visible page text for one of our cities / zips
+    const lines = textOf(document.body).split(/\r?\n/).map(clean).filter(Boolean);
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      const ours = TARGET_CITY_RE.test(ln) || /\b(10[0-2]\d\d|104\d\d|112\d\d|941[0-8]\d|314[01]\d)\b/.test(ln);
+      if (!ours) continue;
+      const c = splitCombined(ln);
+      if (c) return c;
+      if (!detectMarket(ln)) continue;
+      for (let j = i - 1; j >= Math.max(0, i - 3); j--) {   // street may be 1-3 lines up (unit lines in between)
+        if (STREET_RE.test(lines[j]) && !/\d{5}/.test(lines[j])) return { street: lines[j], csz: ln };
+        if (!UNIT_RE.test(lines[j])) break;
+      }
+    }
+    return null;
+  }
+
+  // ---------- Street parsing ----------
+  const TYPES = {
+    ST: 'ST', STREET: 'ST', AVE: 'AVE', AV: 'AVE', AVENUE: 'AVE', BLVD: 'BLVD', BOULEVARD: 'BLVD',
+    DR: 'DR', DRIVE: 'DR', WAY: 'WAY', CT: 'CT', COURT: 'CT', PL: 'PL', PLACE: 'PL', TER: 'TER',
+    TERRACE: 'TER', LN: 'LN', LANE: 'LN', RD: 'RD', ROAD: 'RD', HWY: 'HWY', ALY: 'ALY', ALLEY: 'ALY',
+    CIR: 'CIR', CIRCLE: 'CIR', PLZ: 'PLZ', PLAZA: 'PLZ', PARK: 'PARK', WALK: 'WALK', STWY: 'STWY'
+  };
+  function ordinal(n) {
+    const v = n % 100;
+    if (v >= 11 && v <= 13) return n + 'TH';
+    return n + ({ 1: 'ST', 2: 'ND', 3: 'RD' }[n % 10] || 'TH');
+  }
+  function parseStreet(line) {
+    let s = clean(line).toUpperCase()
+      .replace(/[.,]/g, ' ')
+      .replace(/\s+(APT|UNIT|STE|SUITE|FL|FLOOR|RM|BLDG|#)\s*\S*.*$/, '')
+      .replace(/#\s*\S+$/, '')
+      .replace(/\s+/g, ' ').trim();
+    const m = s.match(/^(\d+)(?:-\d+)?[A-Z]?\s+(.+)$/);
+    if (!m) return null;
+    const num = parseInt(m[1], 10);
+    const parts = m[2].split(' ');
+    let type = '';
+    if (parts.length > 1 && TYPES[parts[parts.length - 1]]) type = TYPES[parts.pop()];
+    let name = parts.join(' ');
+    if (/^\d+$/.test(name)) name = ordinal(parseInt(name, 10));
+    return { num, name, type };
+  }
+  function nameVariants(name) {
+    const out = [name];
+    const m = name.match(/^(\d)(ST|ND|RD|TH)$/);
+    if (m) out.push('0' + name);               // 3RD -> 03RD
+    const m2 = name.match(/^0(\d)(ST|ND|RD|TH)$/);
+    if (m2) out.push(name.slice(1));          // 03RD -> 3RD
+    return out;
+  }
+
+  // ---------- San Francisco ----------
+  // The PIM adds ", SAN FRANCISCO, CA" itself and doesn't decode commas, so send the street only.
+  function pimLink(street) {
+    const st = clean(street)
+      .replace(/[,\s]+(APT|APARTMENT|UNIT|STE|SUITE|FL|FLOOR|RM|PH|BLDG)\b.*$/i, '')
+      .replace(/\s*#\s*\S+.*$/, '')
+      .replace(/[,.]/g, ' ')
+      .replace(/\s+/g, ' ').trim().toUpperCase();
+    return 'https://sfplanninggis.org/pim/?search=' + encodeURIComponent(st);
+  }
+  const SF_LABEL = {
+    'A*': { cls: 'hist', title: 'Class A* — Historic', note: 'Landmark or in a designated historic district (Article 10/11).' },
+    'A': { cls: 'hist', title: 'Class A — Historic', note: 'Known historic resource.' },
+    'B': { cls: 'info', title: 'Class B', note: 'Not a known historic resource. The building is 45+ years old.' },
+    'C': { cls: 'ok', title: 'Class C — Not historic', note: 'No historic resource present.' },
+  };
+  const SF_RANK = ['A*', 'A', 'B', 'C'];
+
+  async function sfQuery(params) {
+    let last;
+    for (const h of SF_HOSTS) {
+      try { return await getJSON(`${h}/resource/${SF_DATASET}.json?` + qs(params)); }
+      catch (e) { last = e; if (/HTTP 4\d\d/.test(e.message)) throw e; }   // bad query: same on both hosts
+    }
+    throw last;
+  }
+  // Field names have changed between versions of the dataset, so read them flexibly
+  function codeOf(r) {
+    for (const k of ['ceqacode', 'ceqa_code', 'ceqa', 'historic_resource_status', 'hist_status', 'status_code', 'category']) {
+      if (r[k] != null && /^(A\*?|B|C)$/i.test(clean(r[k]))) return clean(r[k]).toUpperCase();
+    }
+    const k = Object.keys(r).find(k => /ceqa|hist|status|cat|code/i.test(k) && /^(A\*?|B|C)$/i.test(clean(r[k])));
+    return k ? clean(r[k]).toUpperCase() : '';
+  }
+  const apnOf = r => clean(r.apn || r.blklot || r.mapblklot || r.parcel_number || r.parcel || '');
+
+  // Read a parcel row's address range, whatever the columns are called this year
+  function rowAddr(r) {
+    const keys = Object.keys(r);
+    const k = re => keys.find(x => re.test(x));
+    const lo = k(/^lowstnum$|^(low|from|lo|start)_?(st_?)?(num|no|number)$/i);
+    const hi = k(/^highstnum$|^(high|to|hi|end)_?(st_?)?(num|no|number)$/i);
+    const nm = k(/^stname$|^(st|street)_?name$/i);
+    const ty = k(/^sttype$|^(st|street)_?(type|suffix)$/i);
+    if (lo && nm) {
+      const l = parseFloat(r[lo]), h = parseFloat(r[hi] != null ? r[hi] : r[lo]);
+      if (!isNaN(l)) return { lo: l, hi: isNaN(h) ? l : h, name: clean(r[nm]).toUpperCase(), type: ty ? clean(r[ty]).toUpperCase() : '' };
+    }
+    const ak = k(/^(address|addr|from_address|full_address|situs)/i);
+    if (ak && typeof r[ak] === 'string') {
+      const m = clean(r[ak]).toUpperCase().match(/^(\d+)(?:\s*-\s*(\d+))?\s+(.+?)(?:\s+(ST|AVE|AV|BLVD|DR|WAY|CT|PL|TER|LN|RD|ALY|CIR|PLZ|HWY))?$/);
+      if (m) return { lo: +m[1], hi: +(m[2] || m[1]), name: m[3], type: m[4] ? (TYPES[m[4]] || m[4]) : '' };
+    }
+    return null;
+  }
+  function rowMatches(r, p) {
+    const a = rowAddr(r);
+    if (!a) return false;
+    const names = nameVariants(p.name);
+    const nameOk = names.some(n => a.name === n || a.name.startsWith(n + ' '));
+    if (!nameOk || p.num < Math.min(a.lo, a.hi) || p.num > Math.max(a.lo, a.hi)) return false;
+    // odd and even numbers are on opposite sides of the street
+    if (Number.isInteger(a.lo) && Number.isInteger(a.hi) && a.lo % 2 === a.hi % 2 && p.num % 2 !== a.lo % 2) return false;
+    return true;
+  }
+  function preferType(rows, p) {
+    if (!p.type) return rows;
+    const typed = rows.filter(r => { const a = rowAddr(r); return !a || !a.type || a.type === p.type; });
+    return typed.length ? typed : rows;
+  }
+
+  async function sfByStreet(p) {
+    // 1) by street name, then match the house number to the parcel's number range here
+    //    (works whether the number columns are stored as numbers or text)
+    const nm = p.name.replace(/'/g, "''");
+    const variants = nameVariants(p.name).map(n => `'${n.replace(/'/g, "''")}'`).join(',');
+    try {
+      const rows = await sfQuery({ $where: `upper(stname) in (${variants})`, $limit: 5000 });
+      return preferType(rows.filter(r => rowMatches(r, p)), p);
+    } catch (e) {
+      if (!/HTTP 4\d\d/.test(e.message)) throw e;
+    }
+    // 2) column names changed: full-text search for the street, then match the number
+    const rows = await sfQuery({ $q: nm, $limit: 5000 });
+    return preferType(rows.filter(r => rowMatches(r, p)), p);
+  }
+
+  function sfGeocode(addr) {
+    const zip = (clean(addr.csz).match(/\b\d{5}\b/) || [''])[0];
+    return getJSON(CENSUS_GEO + '?' + qs({ address: `${addr.street}, San Francisco, CA ${zip}`.trim(), benchmark: 'Public_AR_Current', format: 'json' }))
+      .then(g => ({ match: (g && g.result && g.result.addressMatches && g.result.addressMatches[0]) || null }), err => ({ err }));
+  }
+
+  // Distance (meters) from a point to a GeoJSON polygon / multipolygon; 0 if inside
+  function distToGeom(geom, lng, lat) {
+    if (!geom || !geom.coordinates) return Infinity;
+    const polys = geom.type === 'Polygon' ? [geom.coordinates] : geom.type === 'MultiPolygon' ? geom.coordinates : [];
+    const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 111320;
+    let best = Infinity;
+    for (const poly of polys) {
+      const ring = poly[0] || [];
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i], [xj, yj] = ring[j];
+        if (((yi > lat) !== (yj > lat)) && (lng < (xj - xi) * (lat - yi) / (yj - yi) + xi)) inside = !inside;
+        const ax = (xi - lng) * kx, ay = (yi - lat) * ky, bx = (xj - lng) * kx, by = (yj - lat) * ky;
+        const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+        const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+        best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+      }
+      if (inside) return 0;
+    }
+    return best;
+  }
+
+  // Backup: find parcels around the address, then pick the one whose number range
+  // includes the house number (or, failing that, the parcel the point is inside / closest to)
+  let sfGeoCol = null;
+  async function sfByLocation(match, p) {
+    const lng = +match.coordinates.x, lat = +match.coordinates.y;
+    const cols = sfGeoCol ? [sfGeoCol] : ['the_geom', 'shape', 'geometry', 'multipolygon', 'geom'];
+    let rows = [];
+    for (const col of cols) {
+      try {
+        rows = await sfQuery({ $where: `intersects(${col}, '${boxWKT(lng, lat, 40)}')`, $limit: 60 });
+        sfGeoCol = col;
+        break;
+      } catch (e) { /* wrong column name: try the next one */ }
+    }
+    rows = rows.filter(codeOf);
+    if (!rows.length) return { rows: [], how: 'none' };
+    const byAddr = preferType(rows.filter(r => rowMatches(r, p)), p);
+    if (byAddr.length) return { rows: byAddr, how: 'address' };
+    const geoKey = sfGeoCol;
+    const scored = rows.map(r => ({ r, d: distToGeom(r[geoKey], lng, lat) })).sort((a, b) => a.d - b.d);
+    if (!isFinite(scored[0].d)) return { rows: [], how: 'none' };
+    return { rows: [scored[0].r], how: scored[0].d === 0 ? 'map' : 'nearby' };
+  }
+
+  async function checkSF(addr) {
+    const p = parseStreet(addr.street);
+    const pim = pimLink(addr.street);
+    const links = [['Open SF PIM', pim]];
+    if (!p) return { cls: 'bad', valid: false, title: 'Not a valid address', note: "The street address doesn't start with a house number. Check the lead's address.", links };
+
+    const geoP = sfGeocode(addr);                 // runs at the same time as the parcel lookup
+    let rows = [], how = 'address', firstErr = null;
+    try { rows = await sfByStreet(p); } catch (e) { firstErr = e; }
+    const streetMatched = rows.length > 0;
+    let geo = null;
+    if (!rows.some(codeOf)) {
+      geo = await geoP;
+      if (geo.match) {
+        try {
+          const loc = await sfByLocation(geo.match, p);
+          if (loc.rows.length) { rows = loc.rows; how = loc.how; }
+        } catch (e) { if (!firstErr) firstErr = e; }
+      }
+    }
+    rows = rows.filter(codeOf);
+
+    if (!rows.length) {
+      const netFail = (firstErr && !/HTTP 4\d\d/.test(firstErr.message)) && (!geo || geo.err);
+      if (netFail) throw firstErr;
+      if (!streetMatched && geo && !geo.match && !geo.err) {
+        return { cls: 'bad', valid: false, title: 'Not a valid address', note: `${p.num} ${p.name} ${p.type} wasn't found in San Francisco. Check the street and house number on the lead.`.replace(/\s+\./, '.'), links };
+      }
+      return { cls: 'unk', valid: true, title: 'No parcel match found', note: 'The address is real but no parcel came back. Check it on the PIM.', links };
+    }
+    const codes = [...new Set(rows.map(codeOf))];
+    const code = SF_RANK.find(c => codes.includes(c)) || codes[0];
+    const lab = SF_LABEL[code] || { cls: 'unk', title: 'Class ' + code, note: '' };
+    const apns = [...new Set(rows.map(apnOf).filter(Boolean))].slice(0, 3);
+    let extra = '';
+    if (codes.length > 1) extra = ` Parcels ${how === 'nearby' ? 'next to this address' : 'at this address'} show: ${codes.join(', ')} — confirm on the PIM.`;
+    else if (how === 'nearby') extra = ' Closest parcel to the address — confirm on the PIM.';
+    return {
+      cls: how === 'nearby' || (codes.length > 1 && lab.cls !== 'hist') ? 'warn' : lab.cls,
+      valid: true, title: lab.title, code,
+      note: lab.note + extra + (apns.length ? ` Parcel ${apns.join(', ')}.` : ''),
+      links
+    };
+  }
+
+  // ---------- New York City ----------
+  // Rule: if the property lands on ANY colored area of the LPC map, it's historic.
+  // The layers are read from the LPC map itself (cached for 12 hours), so the check
+  // follows whatever that map shows. NYC Open Data is the backup if the map can't be read.
+  function boxWKT(lng, lat, meters) {
+    const dLat = meters / 111320, dLng = meters / (111320 * Math.cos(lat * Math.PI / 180));
+    const a = [lng - dLng, lat - dLat], b = [lng + dLng, lat + dLat];
+    return `POLYGON ((${a[0]} ${a[1]}, ${b[0]} ${a[1]}, ${b[0]} ${b[1]}, ${a[0]} ${b[1]}, ${a[0]} ${a[1]}))`;
+  }
+  function featName(a) {
+    const prefer = ['LM_NAME', 'AREA_NAME', 'HIST_DIST', 'HD_NAME', 'DIST_NAME', 'LPC_NAME', 'SCEN_LM_NA', 'NAME',
+      'lm_name', 'area_name', 'hist_dist', 'lpc_name', 'scen_lm_na', 'name', 'Name', 'landmark'];
+    for (const k of prefer) if (a[k] && typeof a[k] === 'string' && clean(a[k])) return clean(a[k]);
+    const k = Object.keys(a).find(k => /name/i.test(k) && typeof a[k] === 'string' && clean(a[k]));
+    return k ? clean(a[k]) : '';
+  }
+  function featStatus(a) {
+    const k = Object.keys(a).find(k => /status|last_act|calend|current/i.test(k) && typeof a[k] === 'string' && clean(a[k]) && a[k].length < 40);
+    return k ? clean(a[k]) : '';
+  }
+
+  // --- LPC map layers ---
+  const LPC_CACHE = 'hcLpcLayers.v1';
+  const INCLUDE_RE = /histor|landmark|interior|scenic|calendar|district/i;
+  const EXCLUDE_RE = /borough|boundar|communit|council|zip|geo_?form|basemap|label/i;
+  let lpcLayersP = null;
+
+  function findMapIds(o, out) {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) { o.forEach(x => findMapIds(x, out)); return; }
+    if (/^WEB_(MAP|SCENE)$/.test(o.type) && typeof o.itemId === 'string') out.add(o.itemId);
+    for (const k in o) findMapIds(o[k], out);
+  }
+  async function collectLayers(list, out) {
+    await Promise.all((list || []).map(async l => {
+      if (!l) return;
+      if (l.layers && !l.url && (l.layerType === 'GroupLayer' || !l.itemId)) return collectLayers(l.layers, out);
+      let url = l.url;
+      if (!url && l.itemId) { try { url = (await getJSON(AGOL_ITEMS + l.itemId + '?f=json')).url; } catch (e) { return; } }
+      if (!url) return;
+      url = url.split('?')[0].replace(/\/+$/, '');
+      if (/\/(FeatureServer|MapServer)\/\d+$/i.test(url)) { out.push({ url, title: clean(l.title) }); return; }
+      if (/\/(FeatureServer|MapServer)$/i.test(url)) {
+        try {
+          const svc = await getJSON(url + '?f=json');
+          (svc.layers || []).filter(x => !x.subLayerIds).forEach(x => out.push({ url: `${url}/${x.id}`, title: clean(x.name) }));
+        } catch (e) { /* skip */ }
+      }
+    }));
+  }
+  async function discoverLpcLayers() {
+    let cfg = null;
+    for (const path of ['/resources/config/config.json', '/data']) {
+      try { cfg = await getJSON(AGOL_ITEMS + LPC_EXPERIENCE + path + (path === '/data' ? '?f=json' : '')); if (cfg) break; } catch (e) { /* next */ }
+    }
+    const ids = new Set();
+    findMapIds(cfg, ids);
+    const raw = [];
+    for (const id of ids) {
+      try { const wm = await getJSON(AGOL_ITEMS + id + '/data?f=json'); await collectLayers(wm.operationalLayers, raw); } catch (e) { /* skip */ }
+    }
+    // keep only colored-area (polygon) layers about landmarks / districts
+    const seen = new Set();
+    const checked = await Promise.all(raw.filter(l => !seen.has(l.url) && seen.add(l.url)).map(async l => {
+      try {
+        const info = await getJSON(l.url + '?f=json');
+        const title = clean(l.title || info.name);
+        if (info.geometryType !== 'esriGeometryPolygon') return null;
+        if (!INCLUDE_RE.test(title + ' ' + info.name) || EXCLUDE_RE.test(title)) return null;
+        return { url: l.url, title };
+      } catch (e) { return null; }
+    }));
+    return checked.filter(Boolean);
+  }
+  function lpcLayers() {
+    try {
+      const c = JSON.parse(localStorage.getItem(LPC_CACHE) || 'null');
+      if (c && c.layers && c.layers.length && Date.now() - c.t < 12 * 3600e3) return Promise.resolve(c.layers);
+    } catch (e) { /* ignore */ }
+    if (!lpcLayersP) {
+      lpcLayersP = discoverLpcLayers().then(layers => {
+        if (layers.length) { try { localStorage.setItem(LPC_CACHE, JSON.stringify({ t: Date.now(), layers })); } catch (e) { /* ignore */ } }
+        lpcLayersP = null;
+        return layers;
+      }, () => { lpcLayersP = null; return []; });
+    }
+    return lpcLayersP;
+  }
+  async function agsHits(url, lng, lat, meters) {
+    const params = {
+      geometry: `${lng},${lat}`, geometryType: 'esriGeometryPoint', inSR: 4326,
+      spatialRel: 'esriSpatialRelIntersects', outFields: '*', returnGeometry: 'false', f: 'json'
+    };
+    if (meters) { params.distance = meters; params.units = 'esriSRUnit_Meter'; }
+    const r = await getJSON(url + '/query?' + qs(params));
+    if (r && r.error) throw new Error(r.error.message || 'Map query failed');
+    return ((r && r.features) || []).map(f => f.attributes || {});
+  }
+
+  // --- NYC Open Data backup ---
+  const NYC_LAYERS = [
+    { id: 'skyk-mpzq', kind: 'Historic district' },
+    { id: 'buis-pvji', kind: 'Individual landmark' },
+    { id: 'gi7d-8gt5', kind: 'Scenic landmark' },
+  ];
+  const GEO_COLS = ['the_geom', 'multipolygon', 'geometry', 'shape'];
+  const layerGeoCol = {};
+  async function layerHits(layer, wkt) {
+    const cols = layerGeoCol[layer.id] ? [layerGeoCol[layer.id]] : GEO_COLS;
+    let lastErr;
+    for (const col of cols) {
+      try {
+        const rows = await getJSON(`https://data.cityofnewyork.us/resource/${layer.id}.json?` +
+          qs({ $where: `intersects(${col}, '${wkt}')`, $limit: 10 }));
+        layerGeoCol[layer.id] = col;
+        return rows;
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('Map layer unavailable');
+  }
+
+  const houseNum = s => (clean(s).match(/^(\d+(?:-\d+)?)/) || [])[1] || '';
+
+  async function checkNYC(addr, info) {
+    const layersP = lpcLayers();                     // usually cached; runs alongside the address lookup
+    const st = clean(addr.street).replace(/[,\s]+(APT|APARTMENT|UNIT|STE|SUITE|FL|FLOOR|RM|PH|BLDG)\b.*$/i, '').replace(/\s*#\s*\S+.*$/, '');
+    const q = `${st}, ${info.borough}, NY${info.zip ? ' ' + info.zip : ''}`;
+    const geo = await getJSON(NYC_GEO + '?' + qs({ text: q, size: 1 }));
+    const f = geo && geo.features && geo.features[0];
+    const props = (f && f.properties) || {};
+    const pad = (props.addendum && props.addendum.pad) || {};
+    const bbl = clean(pad.bbl || props.pad_bbl || '');
+    const coords = (f && f.geometry && f.geometry.coordinates) || [];
+    const lng = +coords[0], lat = +coords[1];
+    const matched = clean(props.label || props.name || '');
+    const links = [['Open LPC map', LPC_MAP_URL]];
+
+    // Valid address? NYC's address directory must have this exact house number on a tax lot
+    const want = houseNum(st), got = houseNum(props.housenumber);
+    const valid = !!(f && normAddress(clean(props.housenumber)+' '+clean(props.street))===normAddress(st) && String(props.postalcode||'')===info.zip && lng && lat && /^\d{10}$/.test(bbl) && want && got && want.replace(/-/g, '') === got.replace(/-/g, ''));
+    if (!valid) {
+      return {
+        cls: 'bad', valid: false, title: 'Not a valid address',
+        note: `${st} wasn't found in ${info.borough}.` + (matched ? ` Closest match: ${matched}.` : '') + ' Check the street and house number on the lead.',
+        links
+      };
+    }
+    const where = ` Matched: ${matched}.`;
+
+    // Lot record backup (historic district / landmark on the tax lot), in parallel
+    const boroCode = { 1: 'MN', 2: 'BX', 3: 'BK', 4: 'QN', 5: 'SI' }[bbl[0]];
+    const plutoP = getJSON(NYC_PLUTO + '?' + qs({ bbl, $limit: 1 }))
+      .then(r => r.length ? r : getJSON(NYC_PLUTO + '?' + qs({ borough: boroCode, block: parseInt(bbl.slice(1, 6), 10), lot: parseInt(bbl.slice(6), 10), $limit: 1 })))
+      .catch(() => []);
+
+    const hits = [], edge = [];
+    let checked = 0;
+    const layers = await layersP;
+    if (layers.length) {
+      await Promise.all(layers.map(async L => {
+        try {
+          const [inside, near] = await Promise.all([agsHits(L.url, lng, lat, 0), agsHits(L.url, lng, lat, 10)]);
+          checked++;
+          inside.forEach(a => hits.push({ kind: L.title, name: featName(a), status: featStatus(a) }));
+          if (!inside.length) near.forEach(a => edge.push({ kind: L.title, name: featName(a) }));
+        } catch (e) { /* layer unavailable */ }
+      }));
+      if (!checked) { try { localStorage.removeItem(LPC_CACHE); } catch (e) { /* ignore */ } }
+    }
+    if (!checked) {
+      // Backup: same LPC data on NYC Open Data
+      const onPoint = `POINT (${lng} ${lat})`, near = boxWKT(lng, lat, 8);
+      await Promise.all(NYC_LAYERS.map(async layer => {
+        try {
+          const [inside, close] = await Promise.all([layerHits(layer, onPoint), layerHits(layer, near).catch(() => [])]);
+          checked++;
+          inside.forEach(r => hits.push({ kind: layer.kind, name: featName(r), status: featStatus(r) }));
+          if (!inside.length) close.forEach(r => edge.push({ kind: layer.kind, name: featName(r) }));
+        } catch (e) { /* unavailable */ }
+      }));
+    }
+    const pluto = await plutoP;
+    const lot = pluto[0] || {};
+    if (clean(lot.histdist)) hits.push({ kind: 'Historic district', name: clean(lot.histdist) });
+    if (clean(lot.landmark)) hits.push({ kind: 'Individual landmark', name: clean(lot.landmark) });
+
+    const seen = new Set();
+    const uniq = hits.filter(h => { const k = (h.name || h.kind).toUpperCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+    if (uniq.length) {
+      const note = uniq.map(h => h.name ? `${h.kind}: ${h.name}${h.status ? ' (' + h.status + ')' : ''}` : h.kind).join('. ');
+      return { cls: 'hist', valid: true, title: 'Historic', note: note + '.' + where, links };
+    }
+    if (edge.length) {
+      const e = edge[0];
+      return { cls: 'warn', valid: true, title: 'On the edge of a historic area', note: `Right next to ${e.name || e.kind}. Check the LPC map to see if the property is inside it.` + where, links };
+    }
+    if (checked < (layers.length || NYC_LAYERS.length)) {
+      return { cls: 'unk', valid: true, title: "Couldn't confirm", note: 'The landmark map didn’t load. Check it on the LPC map.' + where, links };
+    }
+    return { cls: 'ok', valid: true, title: 'No historic intersection found', note: 'No intersection in the checked LPC layers; verify parcel coverage before relying on this result.' + where, links };
+  }
+
+  // ---------- Savannah, GA ----------
+  // Same rule as NY: if the property lands on any colored historic area of the SAGIS map
+  // (local historic district or National Register historic district), it's historic.
+  const SAV_LAYERS = [
+    { id: 7, kind: 'Local historic district' },
+    { id: 8, kind: 'National Register historic district' },
+  ];
+  function savName(a) {
+    for (const k of ['DISTRICT', 'NAME', 'RESNAME', 'RESOURCE_NAME', 'HIST_NAME', 'DIST_NAME', 'Name', 'District']) {
+      if (a[k] && typeof a[k] === 'string' && clean(a[k])) return clean(a[k]);
+    }
+    const k = Object.keys(a).find(k => /name|district/i.test(k) && typeof a[k] === 'string' && clean(a[k]));
+    return k ? clean(a[k]) : '';
+  }
+
+  async function checkSAV(addr) {
+    const links = [['Open SAGIS map', SAGIS_VIEWER]];
+    const st = clean(addr.street).replace(/[,\s]+(APT|APARTMENT|UNIT|STE|SUITE|FL|FLOOR|RM|PH|BLDG)\b.*$/i, '').replace(/\s*#\s*\S+.*$/, '');
+    const zip = (clean(addr.csz).match(/\b\d{5}\b/) || [''])[0];
+    if (!houseNum(st)) return { cls: 'bad', valid: false, title: 'Not a valid address', note: "The street address doesn't start with a house number. Check the lead's address.", links };
+
+    const g = await getJSON(CENSUS_GEO + '?' + qs({ address: /SAVANNAH/i.test(addr.csz) ? `${st}, Savannah, GA ${zip}`.trim() : `${st}, ${clean(addr.csz)}`, benchmark: 'Public_AR_Current', format: 'json' }));
+    const m = g && g.result && g.result.addressMatches && g.result.addressMatches[0];
+    const matchedNum = m ? houseNum(m.matchedAddress) : '';
+    if (!m || !m.coordinates || matchedNum.replace(/-/g, '') !== houseNum(st).replace(/-/g, '')) {
+      return {
+        cls: 'bad', valid: false, title: 'Not a valid address',
+        note: `${st} wasn't found${/SAVANNAH/i.test(addr.csz) ? ' in Savannah' : ''}.` + (m ? ` Closest match: ${clean(m.matchedAddress)}.` : '') + ' Check the street and house number on the lead.',
+        links
+      };
+    }
+    const lng = +m.coordinates.x, lat = +m.coordinates.y;
+    const where = ` Matched: ${clean(m.matchedAddress)}.`;
+
+    const hits = [], edge = [];
+    let checked = 0;
+    await Promise.all(SAV_LAYERS.map(async layer => {
+      try {
+        const url = `${SAV_MAP}/${layer.id}`;
+        const [inside, near] = await Promise.all([agsHits(url, lng, lat, 0), agsHits(url, lng, lat, 15).catch(() => [])]);
+        checked++;
+        inside.forEach(a => hits.push({ kind: layer.kind, name: savName(a) }));
+        if (!inside.length) near.forEach(a => edge.push({ kind: layer.kind, name: savName(a) }));
+      } catch (e) { /* layer unavailable */ }
+    }));
+
+    if (hits.length) {
+      const seen = new Set();
+      const note = hits.filter(h => !seen.has(h.kind + h.name) && seen.add(h.kind + h.name))
+        .map(h => h.name ? `${h.kind}: ${h.name}` : h.kind).join('. ');
+      return { cls: 'hist', valid: true, title: 'Historic', note: note + '.' + where, links };
+    }
+    if (edge.length) {
+      return { cls: 'warn', valid: true, title: 'On the edge of a historic area', note: `Right next to the ${edge[0].name || edge[0].kind}. Check the SAGIS map to see if the property is inside it.` + where, links };
+    }
+    if (!checked) {
+      return { cls: 'unk', valid: true, title: "Couldn't confirm", note: 'The SAGIS historic map didn’t load. Check it on the SAGIS map.' + where, links };
+    }
+    return { cls: 'ok', valid: true, title: 'Not historic', note: 'Not inside any local or National Register historic district.' + where, links };
+  }
+
+
+    return {checkNYC};
+  }
+  let companyHistoricEngine;
+  // END COMPANY HISTORIC ENGINE
   const preservationResults=new Map();
+  // Interoperability with ConfirmationMGR Historic Check 2.1 and Previous Interactions 4.1.
+  // Read their displayed output only. Never alter their DOM, storage, network functions, or lead fields.
+  function companyHistoricReadout(current){
+    const host=document.getElementById('hc-historic-check'),root=host?.shadowRoot;
+    if(!root||host.style.display==='none')return '';
+    const address=clean(root.getElementById('addr')?.textContent);
+    if(normAddress(address)!==normAddress(current.address))return '';
+    return 'Company Historic Check · '+(clean(root.getElementById('st')?.textContent)||'Checking…')+' · Review in company panel';
+  }
+  function refreshCompatibility(){
+    if(!panel)return;
+    const parent=panel.querySelector('.spa-settings-body');if(!parent)return;
+    let status=parent.querySelector('#spa-compatibility');
+    if(!status){status=document.createElement('small');status.id='spa-compatibility';parent.append(status);}
+    const messages=[];
+    if(document.documentElement.hasAttribute('data-pi-loaded'))messages.push('Company Previous Interactions detected. One interaction writer owns this page.');
+    if(companyHistoricReadout(lead||{}))messages.push('Company Historic Check handles this address. Duplicate lookup paused.');
+    if(document.getElementById('ep-nh-guard'))messages.push('Separate Not Home Guard detected: our audio is paused to avoid double beeps. Visual warnings remain.');
+    status.hidden=!messages.length;const text=messages.join(' ');if(status.textContent!==text)status.textContent=text;
+    updateHistorySound();
+  }
+  async function sfOfficialCheck(current){
+    const geo=await estimateJson('https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?'+new URLSearchParams({address:current.address,benchmark:'Public_AR_Current',format:'json'}));
+    const match=geo?.result?.addressMatches?.find(r=>listingIdentity(r.matchedAddress)===listingIdentity(current.address));
+    if(!match||!listingIdentity(current.address)||!Number.isFinite(match.coordinates?.x)||!Number.isFinite(match.coordinates?.y))throw Error('No exact Census address');
+    let records;
+    for(const host of ['data.sf.gov','data.sfgov.org']){
+      try{records=await estimateJson('https://'+host+'/resource/3tsw-4idn.json?'+new URLSearchParams({$where:'intersects(the_geom, \'POINT ('+match.coordinates.x+' '+match.coordinates.y+')\')',$limit:'100'}));if(!Array.isArray(records)||records.length>=100)throw Error('Incomplete parcel data');break;}catch{records=null;}
+    }
+    if(!records)throw Error('SF data unavailable');
+    const codes=[...new Set(records.map(r=>clean(r.ceqacode||r.ceqa_code||r.category).toUpperCase()).filter(c=>/^(A\*?|B|C)$/.test(c)))];
+    if(!codes.length)throw Error('No exact classified parcel');
+    return 'SF Planning · Class '+codes.join(' / ')+' · '+(codes.some(c=>c.startsWith('A'))?'Historic resource: review SF requirements.':codes.length>1?'Parcel classes differ: verify in PIM.':codes[0]==='B'?'Classification requires review in PIM.':'No historic resource indicated by matched parcel.')+' Verify the parcel in PIM.';
+  }
+  async function savannahOfficialCheck(current){
+    const result=await estimateJson('https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?'+new URLSearchParams({address:current.address,benchmark:'Public_AR_Current',format:'json'}));
+    const match=result?.result?.addressMatches?.find(r=>listingIdentity(r.matchedAddress)===listingIdentity(current.address));
+    if(!match||!listingIdentity(current.address)||!Number.isFinite(match.coordinates?.x)||!Number.isFinite(match.coordinates?.y))throw Error('No exact Census address');
+    const requests=[7,8].map(async layer=>{
+      const params={geometry:match.coordinates.x+','+match.coordinates.y,geometryType:'esriGeometryPoint',inSR:'4326',spatialRel:'esriSpatialRelIntersects',outFields:'*',returnGeometry:'false',f:'json'};
+      const url='https://pub.sagis.org/arcgis/rest/services/OpenData/Historic/MapServer/'+layer+'/query?';
+      const inside=await estimateJson(url+new URLSearchParams(params));
+      const near=await estimateJson(url+new URLSearchParams({...params,distance:'15',units:'esriSRUnit_Meter'}));
+      if(inside.error||near.error||!Array.isArray(inside.features)||!Array.isArray(near.features)||inside.exceededTransferLimit||near.exceededTransferLimit)throw Error('Incomplete SAGIS data');
+      return {inside:inside.features.length,near:near.features.length};
+    });
+    const results=await Promise.allSettled(requests),ok=results.filter(r=>r.status==='fulfilled').map(r=>r.value);
+    if(ok.some(r=>r.inside))return 'SAGIS · Historic district detected. Review the official map before confirming.';
+    if(ok.some(r=>r.near))return 'SAGIS · Near a historic boundary. Verify the exact parcel.';
+    if(ok.length!==2)throw Error('Historic layers incomplete');
+    return 'SAGIS · No district intersection in both checked layers. Verify parcel coverage; this is not project clearance.';
+  }
   async function sfBackgroundCheck(current,check){
     if(typeof GM_openInTab!=='function')throw Error('Background tab permission unavailable');
     const token=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2),key='sixx-sf-job-'+token;
@@ -1656,25 +4448,25 @@
     const current=lead,check=current&&preservationCheck(current);if(!check||!panel)return;
     const key=JSON.stringify([current.id,current.address]);
     const show=text=>{if(lead?.id===current.id&&lead?.address===current.address){const el=panel.querySelector('#spa-preservation-status');if(el)el.textContent=text;refreshWorkflow();}};
+    const shared=companyHistoricReadout(current);if(shared){show(shared);return;}
     if(preservationResults.has(key)){show(preservationResults.get(key));return;}
     if(current.uncertain||!current.street){show('Address needs review before historic lookup.');return;}
     preservationResults.set(key,'Checking official map data…');show('Checking official map data…');
     let message;
     try{
       if(check.kind==='sf'){
-        message=await sfBackgroundCheck(current,check);
+        try{message=await sfOfficialCheck(current);}catch{message=await sfBackgroundCheck(current,check);}
+      }else if(check.kind==='sav'){
+        message=await savannahOfficialCheck(current);
       }else{
-        const number=current.street.match(/^\d+[A-Za-z]?(?:-\d+)?\b/)?.[0];if(!number)throw Error('Address incomplete');
-        const zip=String(current.physicalZip||current.zip).replace(/-\d{4}$/,'');if(!/^\d{5}$/.test(zip))throw Error('Physical ZIP needs review');
-        const params=new URLSearchParams({f:'json',where:"UPPER(Address) LIKE '"+number.toUpperCase()+" %' AND ZipCode = "+Number(zip),outFields:'Address,ZipCode,HD_FLAG,IL_FLAG,Hist_Dist',returnGeometry:'false',resultRecordCount:'100'});
-        const result=await estimateJson('https://services5.arcgis.com/Oos4pNA2538iVFA1/arcgis/rest/services/LPC_HistoricBuildings_Service/FeatureServer/0/query?'+params);
-        if(result.error||!Array.isArray(result.features)||result.exceededTransferLimit)throw Error('Official result incomplete');
-        const records=result.features.map(f=>f.attributes).filter(r=>historicRecordMatch(r,current));
-        const flags=records.flatMap(r=>[Number(r.IL_FLAG)===1?'Individual landmark':'',Number(r.HD_FLAG)===1?'Historic district'+(r.Hist_Dist?' · '+r.Hist_Dist:''):''].filter(Boolean));
-        message=flags.length?[...new Set(flags)].join(' · ')+' — NYC LPC. Review before confirming.':'No exact historic record verified automatically. Check the official map; this is not clearance.';
+        companyHistoricEngine ||= createCompanyHistoricEngine();
+        const borough=/bronx/i.test(current.cityLine)?'Bronx':/brooklyn/i.test(current.cityLine)?'Brooklyn':/queens/i.test(current.cityLine)?'Queens':'Manhattan';
+        const response=await companyHistoricEngine.checkNYC({street:current.street,csz:current.cityLine},{borough,zip:String(current.physicalZip||current.zip).replace(/-\d{4}$/,'')});
+        message='NYC LPC · '+response.title+' · '+response.note;
+
       }
     }catch{message='Automatic historic lookup unavailable. Verify in the official map; status remains unverified.';}
-    preservationResults.set(key,message);show(message);
+    preservationResults.set(key,message);show(companyHistoricReadout(current)||message);
   }
   function preservationMarkup(current){
     const check=preservationCheck(current);if(!check)return '';
@@ -1688,13 +4480,16 @@
     ${preservationMarkup(lead)}
     ${distanceEligible(lead)?`<section><strong>Canada distance</strong><div id="spa-distance" class="status">Calculating automatically…</div><button id="spa-route">Verify in Maps</button><details><summary>Distance source &amp; details</summary><small id="spa-distance-details"></small><small>Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · OSRM routing</small></details></section>`:''}
     <section><strong>History &amp; warnings</strong><div id="spa-history" aria-live="polite">Reading history…</div></section>
-    <section><strong>Duplicate leads</strong><div id="spa-dupes" class="status">Checking automatically…</div></section>
+    <section><strong>Duplicate &amp; calendar checks</strong><div id="spa-dupes" class="status">Checking automatically…</div><details><summary>Appointment calendar</summary><div id="spa-calendar-glitch" class="status">Checking calendar…</div><button type="button" id="spa-calendar-retry">Recheck calendar</button></details></section>
+    <section><strong>Quick forms</strong><div id="spa-quick-forms" class="spa-forms-grid"></div><small>Prefilled for review. You submit.</small></section>
     <section><strong>Property &amp; address</strong><div id="spa-extracted" class="status">Checking automatically…</div>
     <small id="spa-address-status" role="status">Checking address…</small>
     <button id="spa-retry-checks">Recheck</button>
     <div id="spa-unit-warning" class="status" role="status" hidden></div><button id="spa-unit-reviewed" hidden>Checked: no unit applies</button>
     <small id="spa-tabs-status" hidden></small></section>`;
+    setupQuickForms();
     const get=id=>panel.querySelector('#'+id);
+    get('spa-calendar-retry').onclick=()=>{calendarStates.delete(String(lead.id));delete toolkit().check.ran_full;delete toolkit().check.ran_quick;checkCalendarGlitch();};
     const check=preservationCheck(lead);
     if(check)get('spa-preservation-verify').onclick=()=>{
       if(!lead.street||lead.uncertain){notice('Physical address needs review before lookup.');return;}
@@ -1713,7 +4508,7 @@
       warning.textContent='GTA tag unverified';warning.title='Distance stays hidden until the appointment tag identifies Central GTA.';
     }else panel.querySelector('#spa-territory-warning')?.remove();
     setupSections(main);
-    refreshHistory();refreshListing();refreshRoute();updateHeader();discoverTerritory();automaticPreservation();automaticDistance();automaticHousing();automaticAddressCheck();
+    refreshHistory();refreshListing();refreshRoute();updateHeader();discoverTerritory();automaticPreservation();automaticDistance();automaticHousing();automaticAddressCheck();checkCalendarGlitch();
   }
   async function duplicateCheck(){controller?.abort();const token=++generation,current=lead;const box=panel.querySelector('#spa-dupes');box.dataset.strongCount='0';updateSectionFlags(notificationItems);
     if(!current.id||!current.lastName||!current.street||!current.zip){box.textContent='Unavailable: name, address, postal code or lead ID missing.';return;}
@@ -1732,14 +4527,16 @@
       // Mount before parsing lead data. A failed optional reader must not suppress the panel.
       if(!panel||!panel.isConnected){panel=null;identity='';startPanel();panel.querySelector('main').textContent='Loading lead details…';}
       const next=readLead();if(!next.id){setHistoryAlarm('');generation++;controller?.abort();lead=null;identity='';listingType='';matchedListing=null;matchedListings=[];panel.querySelector('main').textContent='Waiting for current lead details…';panel.querySelector('#spa-title').textContent='Property Assistant · Waiting';panel.querySelector('#spa-subtitle').textContent='';panel.querySelector('#spa-stop').style.display='none';const historyBubble=panel.querySelector('#spa-history-bubble');if(historyBubble)historyBubble.hidden=true;for(const id of ['spa-check-badge','spa-unit-badge','spa-territory-warning']){const badge=panel.querySelector('#'+id);if(badge)badge.textContent='';}notice('Waiting for the lead ID. Refresh the lead if this remains.');return;}
-      const key=JSON.stringify(next);if(key===identity){refreshHistory();resumeAutomaticChecks();return;}
+      refreshCompatibility();
+      const key=JSON.stringify(next);if(key===identity){refreshHistory();automaticPreservation();resumeAutomaticChecks();return;}
       generation++;controller?.abort();lead=next;listingType='';matchedListing=null;matchedListings=[];
       renderLead();identity=key; // Only cache successful rendering so the next scan can retry a failure.
       duplicateCheck().catch(()=>notice('Duplicate lookup unavailable. Other checks remain available.'));
-      notice(startupIssues.size?'v0.7.43 · '+[...startupIssues].join('; '):'');
-    }catch(error){identity='';setHistoryAlarm('');if(panel?.querySelector('#spa-notice'))notice('v0.7.43 · Lead reader could not finish ('+String(error?.name||'Error')+'). Retrying automatically.');}
+      notice(startupIssues.size?'v0.7.47 · '+[...startupIssues].join('; '):'');
+    }catch(error){identity='';setHistoryAlarm('');if(panel?.querySelector('#spa-notice'))notice('v0.7.47 · Lead reader could not finish ('+String(error?.name||'Error')+'). Retrying automatically.');}
   }
   function schedule(){clearTimeout(scanTimer);scanTimer=setTimeout(scan,600);}
+  if(location.hostname==='forms.monday.com'){createFormsCalendarToolkit().helper();return;}
   if(location.hostname==='sfplanninggis.org'&&location.pathname.startsWith('/pim/')){
     const token=new URLSearchParams(location.search).get('sixx-preservation-job');if(!token)return;
     const key='sixx-sf-job-'+token,job=savedValue(key,null);
@@ -1779,9 +4576,11 @@
       if(!propertyJobAllowed(job)){done=true;updatePropertyJob(token,'Automatic tabs switched off');return;}
       const text=clean(document.body?.innerText).slice(0,6000);
       if(/captcha|unusual traffic|verify you are human|access denied|enable javascript/i.test(text)){done=true;updatePropertyJob(token,'Search needs your attention');return;}
-      const target=housingCandidate(document,job.source,job.address);if(!target)return;
+      const matched=sourceResults(savedValue(LISTINGS_KEY,[]),job.address,Date.now()).find(s=>s.source===job.source&&s.result)?.result;
+      const target=matched?.url||housingCandidate(document,job.source,job.address);if(!target)return;
       done=true;updatePropertyJob(token,'Reading listing');location.assign(target+'#sixx-property-job='+encodeURIComponent(token));
     };
+    watchValue(LISTINGS_KEY,inspect);
     inspect();const observer=new MutationObserver(()=>{clearTimeout(timer);timer=setTimeout(inspect,700);});observer.observe(document.documentElement,{childList:true,subtree:true});
     setTimeout(()=>{observer.disconnect();if(!done){done=true;updatePropertyJob(token,'No readable listing link; check the search tab');}},30000);return;
   }
@@ -1817,7 +4616,7 @@
           updatePropertyJob(jobToken,'Source unavailable; another source may verify');return;
         }
         result=housingFacts(document,location.origin+location.pathname,tabJob.address);
-        if(!result){updatePropertyJob(jobToken,'Waiting for matching property details');return;}
+        if(!result){saveListingMismatch(tabJob.address,document.querySelector('h1')?.textContent||'',location.origin+location.pathname);updatePropertyJob(jobToken,'Waiting for matching property details');return;}
       }
       else if(source==='Redfin')result=parseRedfinFacts(document.querySelector('h1')?.innerText||'',
         [...document.querySelectorAll('#house-info .keyDetails-row')].map(n=>n.innerText),
@@ -1838,11 +4637,12 @@
     };
     capture();window.addEventListener('focus',()=>{last='';capture();});new MutationObserver(()=>{clearTimeout(timer);timer=setTimeout(capture,700);}).observe(document.body,{childList:true,subtree:true,characterData:true});return;
   }
+  document.addEventListener('sixx-company-status',e=>{if(panel)notice(clean(e.detail));});
   scan();
   watchValue(LISTINGS_KEY,refreshListing);
   watchValue(SECTION_ORDER_KEY,applySectionOrder);
   watchValue(ROUTES_KEY,refreshRoute);
-  if(startupIssues.size&&panel)notice('v0.7.43 · '+[...startupIssues].join('; '));
+  if(startupIssues.size&&panel)notice('v0.7.47 · '+[...startupIssues].join('; '));
   watchValue(HISTORY_SOUND_KEY,updateHistorySound);
   document.addEventListener('pointerdown',unlockHistorySound,{passive:true});document.addEventListener('keydown',unlockHistorySound);
   window.addEventListener('blur',stopHistorySound);window.addEventListener('focus',updateHistorySound);window.addEventListener('pagehide',stopHistorySound);
@@ -1862,3 +4662,1335 @@
   setInterval(()=>{if(!document.hidden)scan();},5000);
   // Made by Montana. No reproduction or redistribution without prior written consent.
 })();
+
+
+
+// BEGIN BUNDLED COMPANY INTERACTIONS
+// Adapted from ConfirmationMGR Previous Interactions + Contract Ready 4.1.
+// Source: https://gist.github.com/ConfirmationMGR/4ac0a4e2ad3f57f42a3aff0732043e68
+// Original authorship retained; integration and safeguards by Montana.
+(function launchCombinedWriter(){
+  if(window.top!==window.self||!/^https:\/\/(?:www\.)?enabledplus\.com$/i.test(location.origin)||!/^\/lead\/?$/i.test(location.pathname))return;
+  const start=()=>{
+(function () {
+  'use strict';
+
+  // Lead page only (enabledplus.com/Lead?L=…)
+  if (!/^\/lead\/?$/i.test(location.pathname)) return;
+  // only one copy ever runs on a page (guards against the script being installed twice)
+  if (document.documentElement.hasAttribute('data-pi-loaded')) return;
+  document.documentElement.setAttribute('data-pi-loaded', '1');
+  document.documentElement.setAttribute('data-pi-owner', 'sixx-combined');
+
+  const initialLeadId=new URLSearchParams(location.search).get('L')||'';
+  const VERSION = '4.1-sixx-0.7.47';
+  function showFoundBanner() {} // Existing top-bar history flags handle this.
+  function crBanner(text, mode) {
+    const msg=mode==='busy'?'Updating contract-ready details…':/^hide/.test(mode)?'':text;
+    document.dispatchEvent(new CustomEvent('sixx-company-status',{detail:msg}));
+  }
+
+
+  const PANEL_ID = 'pi-previous-interactions';
+  const MAX_ROWS = 8;
+  const clean = s => String(s == null ? '' : s).replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const esc = s => clean(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // ---------- result rows ----------
+  // cancelled-sale wordings come first so "Sale Cancelled" isn't read as a plain Sale
+  const RESULT_RE = /^(?:result(?:ed)?\s*[-:]\s*)?(cancel+(?:ed)?\s*[-:]?\s*(?:sale|sold)|(?:sale|sold)\s*[-:]?\s*cancel+(?:ed|ation)?|demo\s*no\s*sale|dns|no\s*demo|sale|sold)\b/i;
+  const LABEL = { SALE: 'Sale', CXL: 'Cancelled Sale', DNS: 'Demo No Sale', ND: 'No Demo' };
+  function resultType(text) {
+    const m = clean(text).match(RESULT_RE);
+    if (!m) return '';
+    const k = m[1].toLowerCase().replace(/\s+/g, '');
+    if (k === 'demonosale' || k === 'dns') return 'DNS';
+    if (k === 'nodemo') return 'ND';
+    if (/cancel/.test(k)) return 'CXL';
+    return 'SALE';
+  }
+
+  const DATE_RE = /\b(\d{1,2})\/(\d{1,2})\/(\d{2,4})\b/;
+  function fmtDate(m) {
+    const y = m[3].length === 2 ? '20' + m[3] : m[3];
+    return m[1].padStart(2, '0') + '/' + m[2].padStart(2, '0') + '/' + y;
+  }
+  const dateMs = d => { const m = String(d).match(DATE_RE); return m ? new Date(+fmtDate(m).slice(6), +m[1] - 1, +m[2]).getTime() : 0; };
+
+  function cleanName(s) {
+    const t = clean(s).replace(/^@\w+\s*[-\u2013:]\s*/, '').replace(/\(.*?\)/g, '').trim();
+    if (!t || t.length > 40) return '';
+    if (!/^[A-Za-z][A-Za-z.,'\- ]+$/.test(t)) return '';
+    if (resultType(t) || /appointment|confirm|message|text|note|not home|covered|pending|cancel|result|history|status|n\/a|none/i.test(t)) return '';
+    return t;
+  }
+
+  // header names for the table a row sits in (lower case), or null
+  function headerFor(tr) {
+    const table = tr.closest('table');
+    if (!table) return null;
+    let hr = table.querySelector('thead tr');
+    if (!hr) hr = [...table.rows].find(r => r.querySelector('th'));
+    if (!hr || hr === tr) return null;
+    return [...hr.cells].map(c => clean(c.textContent).toLowerCase());
+  }
+
+  function absUrl(h) {
+    try {
+      const u = new URL(h, location.href);
+      if (u.origin !== location.origin) return '';
+      if (/^\/lead\/?$/i.test(u.pathname)) return '';   // a link back to a lead page isn't the result
+      return u.href;
+    } catch (e) { return ''; }
+  }
+
+  // the page that opens when you click the result (where the quote is)
+  function findResultLink(tr, cell) {
+    const cands = [...cell.querySelectorAll('a,[onclick]'), cell, ...tr.querySelectorAll('a,[onclick]'), tr];
+    for (const el of cands) {
+      const href = el.getAttribute('href') || '';
+      if (href && !/^(javascript:|#|mailto:|tel:)/i.test(href)) { const u = absUrl(href); if (u) return u; }
+      const js = (el.getAttribute('onclick') || '') + ' ' + (/^javascript:/i.test(href) ? href : '');
+      const m = js.match(/['"]([^'"\s]*?\.aspx[^'"\s]*)['"]/i) || js.match(/['"]((?:\/|https?:)[^'"\s]*\?[^'"\s]*)['"]/i);
+      if (m) { const u = absUrl(m[1].replace(/&amp;/g, '&')); if (u) return u; }
+      const pb = js.match(/__doPostBack\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]/);
+      if (pb) return 'postback:' + pb[1] + '|' + pb[2];
+    }
+    // no link on the row: build the rep reporting page from the appointment id if the row carries one
+    const html = tr.innerHTML;
+    const a = html.match(/[?&;]a=(\d{5,})/i) || html.match(/appt\w*id\W{1,5}(\d{5,})/i);
+    const L = new URLSearchParams(location.search).get('L');
+    if (a && L) return absUrl('/RepReporting.aspx?l=' + L + '&a=' + a[1]);
+    return '';
+  }
+
+  // Only this lead's History counts. Result rows anywhere else on the page
+  // (related leads, other leads at the address, etc.) are ignored.
+  const HIST_RE = /history/i;
+  const OTHER_RE = /related|duplicate|other\s*leads?|household|matching|similar|same\s*(address|phone)|previous\s*leads?/i;
+  function sectionLabels(tr) {
+    const labels = [];
+    const table = tr.closest('table');
+    const hdr = headerFor(tr);
+    if (hdr) labels.push(hdr.join(' '));
+    if (table && table.rows[0] && table.rows[0] !== tr) { const t = clean(table.rows[0].textContent); if (t.length < 80) labels.push(t); }
+    let el = table, depth = 0;
+    while (el && el !== document.body && depth++ < 8) {
+      labels.push((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''));
+      let sib = el.previousElementSibling, n = 0;
+      while (sib && n++ < 3) { const t = clean(sib.textContent); if (t && t.length < 80) labels.push(t); sib = sib.previousElementSibling; }
+      el = el.parentElement;
+    }
+    return labels.filter(l => clean(l));
+  }
+  function inLeadHistory(tr) {
+    for (const l of sectionLabels(tr)) {      // the closest label decides
+      if (OTHER_RE.test(l)) return false;
+      if (HIST_RE.test(l)) return true;
+    }
+    return false;
+  }
+
+  function scanHistory() {
+    const out = [];
+    const rows = [...document.querySelectorAll('tr')].filter(r =>
+      !r.closest('#' + PANEL_ID) && !r.querySelector('table') && r.cells.length >= 2 && r.cells.length <= 15);
+    for (const tr of rows) {
+      const cells = [...tr.cells];
+      const ci = cells.findIndex(c => { const t = clean(c.textContent); return t.length < 40 && !!resultType(t); });
+      if (ci < 0) continue;
+      if (!inLeadHistory(tr)) continue;
+      if (/(set|deleted|cancel+ed)\s+appointment/i.test(clean(tr.textContent))) continue;
+      const type = resultType(cells[ci].textContent);
+      const hdr = headerFor(tr);
+
+      // date: the appointment date column if there is one, otherwise the first date on the row
+      let date = '', fromApptCol = false;
+      if (hdr) {
+        const di = hdr.findIndex(h => /appt|appointment/.test(h) && /date/.test(h));
+        const m = di >= 0 && cells[di] ? clean(cells[di].textContent).match(DATE_RE) : null;
+        if (m) { date = fmtDate(m); fromApptCol = true; }
+      }
+      if (!date) for (const c of cells) { const m = clean(c.textContent).match(DATE_RE); if (m) { date = fmtDate(m); break; } }
+
+      // DC: the rep column if there is one, otherwise the name next to the result
+      let dc = '';
+      if (hdr) {
+        const ri = hdr.findIndex(h => /\b(rep|dc|consultant|salesperson|sales ?rep|assigned( to)?|done by|user)\b/.test(h));
+        if (ri >= 0 && cells[ri]) dc = cleanName(cells[ri].textContent);
+      }
+      for (let k = ci + 1; k < cells.length && !dc; k++) dc = cleanName(cells[k].textContent);
+      for (let k = ci - 1; k >= 0 && !dc; k--) dc = cleanName(cells[k].textContent);
+
+      out.push({ type, date, fromApptCol, dc, link: type === 'ND' ? '' : findResultLink(tr, cells[ci]), row: tr });
+    }
+    out.sort((a, b) => dateMs(b.date) - dateMs(a.date));
+    return dedupe(out).slice(0, MAX_ROWS);
+  }
+
+  // The same result can show in more than one place (History notes and Appointment History),
+  // with the logged date a day off or the name written "Long, Justin". Each interaction shows once.
+  const normDc = s => clean(s).toLowerCase().replace(/[^a-z ,]/g, '').split(/[\s,]+/).filter(Boolean).sort().join(' ');
+  const apptId = link => (String(link).match(/[?&]a=(\d+)/i) || [])[1] || '';
+  const sameKind = (a, b) => a === b || (a === 'SALE' && b === 'CXL') || (a === 'CXL' && b === 'SALE');
+  function dedupe(list) {
+    const kept = [];
+    for (const e of list) {
+      const id = apptId(e.link), dc = normDc(e.dc), ms = dateMs(e.date);
+      const dup = kept.find(o =>
+        (id && o._id === id) ||                                                   // same appointment
+        (sameKind(o.type, e.type) && (
+          (dc && o._dc === dc && Math.abs(o._ms - ms) <= (o.type === e.type ? 3 : 60) * 864e5) ||  // same DC: within 3 days, or 60 days for a sale that was cancelled later
+          ((!dc || !o._dc) && o._ms === ms))));                                    // same result, same day, a name missing
+      if (!dup) { kept.push(Object.assign(e, { _id: id, _dc: dc, _ms: ms })); continue; }
+      // a Sale that was later cancelled shows once, as Cancelled Sale, with the sale's date and quote
+      if (dup.type !== e.type && (dup.type === 'CXL' || e.type === 'CXL')) {
+        const sale = dup.type === 'SALE' ? dup : e;
+        dup.type = 'CXL';
+        if (sale.date) { dup.date = sale.date; dup._ms = dateMs(sale.date); dup.fromApptCol = sale.fromApptCol; }
+        if (sale.link) { dup.link = sale.link; dup._id = apptId(sale.link); }
+        if (!dup.dc && e.dc) { dup.dc = e.dc; dup._dc = dc; }
+        continue;
+      }
+      if (!dup.link && e.link) { dup.link = e.link; dup._id = id; }              // keep the best details from both
+      if (!dup.dc && e.dc) { dup.dc = e.dc; dup._dc = dc; }
+      if (e.date && (!dup.date || (e.fromApptCol && !dup.fromApptCol))) { dup.date = e.date; dup._ms = ms; dup.fromApptCol = e.fromApptCol; }  // appointment date beats logged date
+    }
+    return kept;
+  }
+
+  // ---------- quote from the result page (read in the background) ----------
+  const MONEY_RE = /\$?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d{3,7}(?:\.\d{1,2})?)/;
+  const toNum = s => { const m = clean(s).match(MONEY_RE); return m ? parseFloat(m[1].replace(/,/g, '')) : NaN; };
+  const money = n => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  function labelFor(el, doc) {
+    const bits = [];
+    const id = el.getAttribute('id') || '';
+    if (id) { const l = doc.querySelector('label[for="' + id.replace(/"/g, '') + '"]'); if (l) bits.push(clean(l.textContent)); }
+    const td = el.closest('td');
+    if (td && td.previousElementSibling) bits.push(clean(td.previousElementSibling.textContent));
+    let p = el.previousSibling, n = 0;
+    while (p && n++ < 3) { const t = clean(p.textContent); if (t) { bits.push(t); break; } p = p.previousSibling; }
+    bits.push(id, el.getAttribute('name') || '');
+    return bits.join(' ').slice(0, 200);
+  }
+
+  function fieldPairs(doc) {
+    const pairs = [];
+    doc.querySelectorAll('input, select, textarea').forEach(el => {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      if (/^(hidden|submit|button|image|checkbox|radio|file|password|reset)$/.test(type)) return;
+      let val = '';
+      if (el.tagName === 'SELECT') { const o = el.querySelector('option[selected]'); val = o ? clean(o.textContent) : ''; }
+      else if (el.tagName === 'TEXTAREA') val = clean(el.textContent);
+      else val = clean(el.getAttribute('value'));
+      if (val) pairs.push({ label: labelFor(el, doc), value: val });
+    });
+    doc.querySelectorAll('tr').forEach(tr => {
+      if (tr.querySelector('table')) return;
+      const cs = [...tr.cells].map(c => clean(c.textContent));
+      for (let i = 0; i < cs.length - 1; i++) if (cs[i] && cs[i + 1] && cs[i].length < 60) pairs.push({ label: cs[i], value: cs[i + 1] });
+    });
+    return pairs;
+  }
+
+  const BEST_RE = /total\W*(house|project|quote|quoted|price|contract|sale|job)|house\W*quote|grand\W*total|quoted?\W*(price|amount)|total\W*quote|contract\W*(price|amount|total)|sale\W*(price|amount)/i;
+  const OK_RE = /quote|price|total|contract|amount/i;
+  const SKIP_RE = /per\b|each|unit\s*price|tax|deposit|down|monthly|payment|discount|rebate|commission|financ|rate|apr|term|balance due/i;
+
+  // everything you can read in a row, in order: words, and the numbers in boxes
+  function tokensIn(root) {
+    const out = [], tw = root.ownerDocument.createTreeWalker(root, 1 | 4);
+    let n;
+    while ((n = tw.nextNode())) {
+      if (n.nodeType === 3) {
+        const p = n.parentNode;
+        if (p && /^(SCRIPT|STYLE|OPTION|TEXTAREA)$/.test(p.nodeName)) continue;
+        const t = clean(n.nodeValue); if (t) out.push(t);
+      } else if (n.nodeName === 'INPUT') {
+        const hiddenCopy = /display\s*:\s*none|visibility\s*:\s*hidden/i.test(n.getAttribute('style') || '') || /_ClientState$|_Value$/i.test(n.id || '');
+        if (!hiddenCopy && /^(text|number|tel|)$/i.test(n.getAttribute('type') || '')) { const v = clean(n.getAttribute('value')); if (v) out.push(v); }
+      } else if (n.nodeName === 'SELECT') {
+        const o = n.querySelector('option[selected]'); if (o) out.push(clean(o.textContent));
+      }
+    }
+    return out;
+  }
+  const numTok = t => { const m = String(t).match(/^(?:.*:\s*)?(\d{1,3})$/); return m ? +m[1] : null; };   // "5", "Series 1: 5"
+  function doorName(label, n) {
+    const kind = /non\W*rba/i.test(label) ? 'non-RbA entry ' : /rba/i.test(label) ? 'RbA entry ' : /patio/i.test(label) ? 'patio ' : /entry/i.test(label) ? 'entry ' : '';
+    return n + ' ' + kind + (n === 1 ? 'door' : 'doors');
+  }
+  // Total House row: # of windows (Series 1, Series 2…), # of doors (Patio / Non-RbA Entry / RbA Entry), $$ amount if sold
+  function unitsText(windows, doors) {
+    return [windows ? windows + (windows === 1 ? ' window' : ' windows') : '', ...doors].filter(Boolean).join(' + ');
+  }
+
+  // RepReporting.aspx has a Total House row and a Total Quoted row for each result type (Demo No Sale, Sale, …);
+  // only the section for this result is filled in.
+  // Rule: use Total House. If Total House has no windows or doors, use Total Quoted instead.
+  function pickHouseOrQuoted(h, q) {
+    if (h && h.units) return { quote: h.quote, units: h.units };
+    if (q && (q.units || q.quote)) return { quote: q.quote, units: q.units };
+    return { quote: h ? h.quote : '', units: '' };
+  }
+
+  // 1) by box names: <type>_11/_11_Series2/_12/_12_EntryDoors/_rbaEntryDoorsTotal/_13 = Total House,
+  //    <type>_14/_14_Series2/_15/_15_EntryDoors/_rbaEntryDoorsQuoted/_16 = Total Quoted
+  function fieldValue(doc, name) {
+    const el = doc.querySelector('[name="' + name + '"], [id="' + name + '"]');
+    if (!el) return '';
+    if (el.tagName === 'SELECT') { const o = el.querySelector('option[selected]'); return o ? clean(o.textContent) : ''; }
+    if (el.tagName === 'INPUT') return clean(el.getAttribute('value'));
+    return clean(el.textContent);
+  }
+  const intOf = v => { const m = String(v).match(/^\s*(\d{1,3})\s*$/); return m ? +m[1] : 0; };
+  function readNamedRow(doc, p, n, rbaName) {
+    const raw = {
+      w1: fieldValue(doc, p + '_' + n), w2: fieldValue(doc, p + '_' + n + '_Series2'),
+      patio: fieldValue(doc, p + '_' + (n + 1)), entry: fieldValue(doc, p + '_' + (n + 1) + '_EntryDoors'),
+      rba: fieldValue(doc, p + '_' + rbaName), amt: fieldValue(doc, p + '_' + (n + 2))
+    };
+    const windows = intOf(raw.w1) + intOf(raw.w2);
+    const doors = [];
+    if (intOf(raw.patio)) doors.push(doorName('patio', intOf(raw.patio)));
+    if (intOf(raw.entry)) doors.push(doorName('non-rba entry', intOf(raw.entry)));
+    if (intOf(raw.rba)) doors.push(doorName('rba entry', intOf(raw.rba)));
+    const amount = toNum(raw.amt);
+    return { quote: amount > 0 ? money(amount) : '', units: unitsText(windows, doors), filled: Object.values(raw).filter(Boolean).length };
+  }
+  function parseByFieldNames(doc) {
+    const prefixes = new Set();
+    doc.querySelectorAll('[name$="_11"], [id$="_11"]').forEach(el => prefixes.add((el.getAttribute('name') || el.id).replace(/_11$/, '')));
+    let best = null;
+    for (const p of prefixes) {
+      const h = readNamedRow(doc, p, 11, 'rbaEntryDoorsTotal');
+      const q = readNamedRow(doc, p, 14, 'rbaEntryDoorsQuoted');
+      const filled = h.filled + q.filled;
+      if (!filled) continue;                                    // a section for another result type: empty
+      if (!best || filled > best.filled) best = { h, q, filled };
+    }
+    return best ? pickHouseOrQuoted(best.h, best.q) : null;
+  }
+
+  const hiddenSection = el => { for (let a = el; a && a.getAttribute; a = a.parentElement) if (/display\s*:\s*none/i.test(a.getAttribute('style') || '')) return true; return false; };
+
+  // 2) backup: by the labels on the page (Total House ----> / Total Quoted -->)
+  function readRow(cell, startRe) {
+    let row = cell;
+    for (let k = 0; row && k < 12 && !(/amount\s*if\s*sold/i.test(row.textContent) && /#\s*of\s*windows/i.test(row.textContent)); k++) row = row.parentElement;
+    if (!row) return null;
+    let t = tokensIn(row);
+    const start = t.findIndex(x => startRe.test(x));
+    if (start < 0) return null;
+    t = t.slice(start);
+    const nextRow = t.findIndex((x, i) => i > 0 && /^total\s*(house|quoted)/i.test(x));
+    if (nextRow > 0) t = t.slice(0, nextRow);                      // just this one row
+    const iw = t.findIndex(x => /#\s*of\s*windows/i.test(x));
+    const id = t.findIndex(x => /#\s*of\s*doors/i.test(x));
+    const ia = t.findIndex(x => /amount/i.test(x) && /\$|sold|quoted/i.test(x));
+    const stopAfter = i => Math.min(...[iw, id, ia, t.length].filter(x => x > i));
+    let windows = 0;
+    if (iw >= 0) for (let i = iw + 1; i < stopAfter(iw); i++) { const n = numTok(t[i]); if (n !== null) windows += n; }
+    const doors = [];
+    if (id >= 0) {
+      let label = '';
+      for (let i = id + 1; i < stopAfter(id); i++) {
+        const n = numTok(t[i]);
+        if (n === null) { label = t[i]; continue; }
+        if (n > 0) doors.push(doorName(/:\s*\d+$/.test(t[i]) ? t[i] : label, n));
+        label = '';
+      }
+    }
+    let amount = NaN;
+    if (ia >= 0) for (let i = ia + 1; i < stopAfter(ia); i++) { const v = t[i].replace(/^.*(if\s*sold|quoted):?/i, ''); if (/\d/.test(v)) { amount = toNum(v); break; } }
+    return { quote: amount > 0 ? money(amount) : '', units: unitsText(windows, doors), filled: (windows ? 1 : 0) + doors.length + (amount > 0 ? 1 : 0) };
+  }
+  function parseTotalHouse(doc) {
+    const cells = [...doc.querySelectorAll('td, th, div, span, label, b, strong, font, p')]
+      .filter(el => { const t = clean(el.textContent); return t.length < 30 && /^total\s*(house|quoted)\b/i.test(t); })
+      .filter((el, _, all) => !all.some(o => o !== el && el.contains(o)));   // innermost boxes only, in page order
+    // pair each Total House row with the Total Quoted row that follows it (same result section)
+    const sections = [];
+    for (const el of cells) {
+      if (/^total\s*house/i.test(clean(el.textContent))) sections.push({ house: el, quoted: null });
+      else if (sections.length && !sections[sections.length - 1].quoted) sections[sections.length - 1].quoted = el;
+    }
+    if (!sections.length) return null;
+    let best = null;
+    for (const sec of sections) {
+      const h = readRow(sec.house, /^total\s*house/i);
+      const q = sec.quoted ? readRow(sec.quoted, /^total\s*quoted/i) : null;
+      let score = (h ? h.filled : 0) + (q ? q.filled : 0);
+      if (hiddenSection(sec.house)) score -= 0.5;              // a hidden section only wins if nothing visible is filled
+      if (!best || score > best.score) best = { h, q, score };
+    }
+    return pickHouseOrQuoted(best.h, best.q);
+  }
+
+  function parseQuote(doc) {
+    const byName = parseByFieldNames(doc);
+    if (byName && (byName.quote || byName.units)) return byName;
+    const th = parseTotalHouse(doc);
+    if (th) return th;
+    return { quote: '', units: '', noTotalHouse: true };   // never guess from other parts of a page
+    const pairs = fieldPairs(doc);
+    let best = null;
+    for (const p of pairs) {
+      const n = toNum(p.value);
+      if (!(n >= 100) || SKIP_RE.test(p.label)) continue;
+      const score = BEST_RE.test(p.label) ? 3 : OK_RE.test(p.label) ? 2 : 0;
+      if (!score) continue;
+      if (!best || score > best.score || (score === best.score && n > best.n)) best = { n, score };
+    }
+    // page text with a space between every piece, so "Windows" | "7" | "Doors" don't run together
+    const bits = [];
+    if (doc.body) {
+      const tw = doc.createTreeWalker(doc.body, 4);
+      while (tw.nextNode()) { const p = tw.currentNode.parentNode; if (p && /^(SCRIPT|STYLE)$/.test(p.nodeName)) continue; const t = clean(tw.currentNode.nodeValue); if (t) bits.push(t); }
+    }
+    const text = bits.join(' ');
+    if (!best) {
+      const m = text.match(/total[^$\d]{0,30}\$?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d{3,7}\.\d{2})/i);
+      if (m) best = { n: parseFloat(m[1].replace(/,/g, '')), score: 1 };
+    }
+
+    const count = (labelRe, textRe) => {
+      // a labeled field wins, even when it says 0
+      for (const p of pairs) {
+        if (labelRe.test(p.label) && !/price|\$|cost|amount|per\b/i.test(p.label) && /^\d{1,3}$/.test(p.value)) return +p.value;
+      }
+      const m = text.match(textRe);
+      return m ? +m[1] : 0;
+    };
+    const windows = count(/\bwindows?\b|window\W*(count|qty|quantity)/i, /\b(\d{1,3})\s*(?:total\s*)?windows?\b/i);
+    const doors = count(/\b(patio\s*)?doors?\b/i, /\b(\d{1,3})\s*(?:patio\s*|entry\s*|sliding\s*)?doors?\b/i);
+    const units = [];
+    if (windows) units.push(windows + (windows === 1 ? ' window' : ' windows'));
+    if (doors) units.push(doors + (doors === 1 ? ' door' : ' doors'));
+    return { quote: best ? money(best.n) : '', units: units.join(' + ') };
+  }
+
+  // A fresh, untouched copy of this lead page's form (so the click never sends anything typed on the page)
+  let freshForm = null;
+  function getFreshForm() {
+    if (!freshForm) freshForm = fetch(location.href, { credentials: 'include' }).then(r => r.text()).then(html => {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const form = doc.querySelector('form');
+      if (!form) throw new Error('lead page form not found');
+      const data = new URLSearchParams();
+      form.querySelectorAll('input, select, textarea').forEach(el => {
+        const name = el.getAttribute('name');
+        if (!name || el.hasAttribute('disabled')) return;
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (/^(submit|button|image|file|reset)$/.test(t)) return;
+        if (t === 'checkbox' || t === 'radio') { if (el.hasAttribute('checked')) data.append(name, el.getAttribute('value') || 'on'); return; }
+        if (el.tagName === 'SELECT') { const o = el.querySelector('option[selected]') || el.querySelector('option'); if (o) data.append(name, o.getAttribute('value') != null ? o.getAttribute('value') : o.textContent); return; }
+        data.append(name, el.tagName === 'TEXTAREA' ? el.textContent : (el.getAttribute('value') || ''));
+      });
+      return { data, action: new URL(form.getAttribute('action') || location.href, location.href).href };
+    }).catch(e => { freshForm = null; throw e; });
+    return freshForm;
+  }
+
+  // addresses on a page that could be the result: frames, pop-ups, redirects, result/report pages
+  function nextUrls(html) {
+    const out = [];
+    const res = [
+      /<i?frame[^>]+src\s*=\s*['"]([^'"]+)['"]/gi,
+      /(?:radopen|window\.open|location\.href\s*=|location\.replace|navigateUrl["']?\s*[:=])\s*\(?\s*['"]([^'"]+\.aspx[^'"]*)['"]/gi,
+      /['"]([^'"\s<>]*(?:RepReport|Result|Quote|Sale)[^'"\s<>]*\.aspx(?:\?[^'"\s<>]*)?)['"]/gi
+    ];
+    for (const re of res) { let m; while ((m = re.exec(html))) { const u = absUrl(m[1].replace(/&amp;/g, '&').replace(/\\u0026/g, '&')); if (u && !out.includes(u)) out.push(u); } }
+    return out;
+  }
+
+  // Get the page you'd see after clicking the result, in the background
+  async function fetchResultHtml(link) {
+    let html;
+    if (link.startsWith('postback:')) {
+      const [target, arg] = link.slice(9).split('|');
+      const f = await getFreshForm();
+      const data = new URLSearchParams(f.data);
+      data.set('__EVENTTARGET', target);
+      data.set('__EVENTARGUMENT', arg || '');
+      html = await (await fetch(f.action, { method: 'POST', credentials: 'include', body: data, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } })).text();
+    } else {
+      html = await (await fetch(link, { credentials: 'include' })).text();
+    }
+    // follow frames / pop-ups (up to 2 steps) until we reach the page with the Total House row
+    const tried = new Set([link]);
+    for (let hop = 0; hop < 2 && !/total\s*house/i.test(html); hop++) {
+      const next = nextUrls(html).filter(u => !tried.has(u)).slice(0, 4);
+      if (!next.length) break;
+      let found = false;
+      for (const u of next) {
+        tried.add(u);
+        const h = await (await fetch(u, { credentials: 'include' })).text();
+        if (/total\s*house/i.test(h)) { html = h; found = true; break; }
+        if (!found && hop === 0) html = h;
+      }
+      if (found) break;
+    }
+    return html;
+  }
+
+  const memo = {};
+  function getQuote(url) {
+    if (memo[url]) return memo[url];
+    let cached = null;
+    try { cached = JSON.parse(sessionStorage.getItem('pi5:' + location.search + url) || 'null'); } catch (e) {}
+    if (cached) return (memo[url] = Promise.resolve(cached));
+    return (memo[url] = fetchResultHtml(url)
+      .then(html => {
+        const q = parseQuote(new DOMParser().parseFromString(html, 'text/html'));
+        if (q.quote) { try { sessionStorage.setItem('pi5:' + location.search + url, JSON.stringify(q)); } catch (e) {} }
+        return q;
+      })
+      .catch(e => { console.warn('[Previous Interactions] quote read failed', url, e); delete memo[url]; return { quote: '', units: '', error: true }; }));
+  }
+
+  // ---------- yellow box ----------
+  function isYellow(el) {
+    const m = getComputedStyle(el).backgroundColor.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?/);
+    if (!m || (m[4] !== undefined && +m[4] < 0.5)) return false;
+    return +m[1] >= 230 && +m[2] >= 215 && +m[3] <= 170;
+  }
+  function findYellowBox() {
+    const pools = [
+      'textarea',
+      '[style*="yellow" i], [style*="255, 255, 0"], [style*="#ff0" i], [bgcolor]',
+      'div, td, span, p'
+    ];
+    for (const sel of pools) {
+      const list = [...document.querySelectorAll(sel)].slice(0, 4000);
+      for (const el of list) {
+        if (el.closest('#' + PANEL_ID)) continue;
+        if (el.offsetWidth > 120 && isYellow(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  // ---------- panel ----------
+  function css() {
+    if (document.getElementById(PANEL_ID + '-css')) return;
+    const s = document.createElement('style');
+    s.id = PANEL_ID + '-css';
+    s.textContent = `
+#${PANEL_ID}{box-sizing:border-box;margin:0 0 4px;padding:5px 8px 6px;background:#fffbe0;border:1px solid #e3c94a;border-left:4px solid #b8860b;
+  font:12px/1.45 Tahoma,Verdana,Segoe UI,sans-serif;color:#2b2410;text-align:left}
+#${PANEL_ID} .pi-h{font-weight:bold;font-size:12px;color:#7a5a00;margin-bottom:2px}
+#${PANEL_ID} .pi-r{display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline;padding:1px 0}
+#${PANEL_ID} .pi-t{font-weight:bold;min-width:104px}
+#${PANEL_ID} .pi-SALE{color:#1d7a2e}
+#${PANEL_ID} .pi-DNS{color:#b35c00}
+#${PANEL_ID} .pi-ND{color:#a3261d}
+#${PANEL_ID} .pi-CXL{color:#7a3e9d}
+#${PANEL_ID} .pi-q{font-weight:bold}
+#${PANEL_ID} .pi-m{color:#8a7d55;font-style:italic}
+#${PANEL_ID} a{color:inherit;text-decoration:none}
+#${PANEL_ID} a:hover{text-decoration:underline}
+#${PANEL_ID}.pi-float{position:fixed;top:8px;right:8px;z-index:99999;max-width:460px;box-shadow:0 2px 8px rgba(0,0,0,.2)}`;
+    document.head.appendChild(s);
+  }
+
+  function rowHtml(e, q) {
+    let quote = '';
+    const href = /^https?:/.test(e.link || '') ? e.link : location.href;
+    if (e.type !== 'ND') {
+      if (!e.link) quote = '<span class="pi-m">no quote link on the result</span>';
+      else if (!q) quote = '<span class="pi-m">getting quote…</span>';
+      else if (q.quote || q.units) quote = '<a class="pi-q" href="' + esc(href) + '" target="_blank" title="Open the result">' + esc([q.units, q.quote].filter(Boolean).join('  ')) + '</a>';
+      else quote = '<a class="pi-m" href="' + esc(href) + '" target="_blank">quote not found</a>';
+    }
+    return '<div class="pi-r"><span class="pi-t pi-' + e.type + '">' + LABEL[e.type] + '</span>' +
+      '<span>' + esc(e.date || 'no date') + '</span>' +
+      '<span>' + esc(e.dc || 'DC not listed') + '</span>' + quote + '</div>';
+  }
+
+  let lastSig = '', building = false;
+  function render(entries, quotes) {
+    css();
+    const all = document.querySelectorAll('[data-pi-panel]');
+    for (let i = 1; i < all.length; i++) all[i].remove();
+    let panel = all[0] || null;
+    const box = findYellowBox();
+    if (!panel) {
+      panel = document.createElement('div');
+      panel.id = PANEL_ID;
+      panel.setAttribute('data-pi-panel', '1');
+      if (box && box.parentNode) {
+        box.parentNode.insertBefore(panel, box);
+        if (box.offsetWidth > 200) panel.style.width = box.offsetWidth + 'px';
+      } else {
+        panel.className = 'pi-float';
+        document.body.appendChild(panel);
+      }
+    }
+    panel.innerHTML = '<div class="pi-h">Previous Interactions</div>' +
+      (entries.length ? entries.map((e, i) => rowHtml(e, quotes[i])).join('')
+        : '<div class="pi-m">No past Sale, Cancelled Sale, Demo No Sale or No Demo on this lead</div>');
+  }
+
+  // ---------- typing it into the yellow box ----------
+  // The block always sits at the top of the yellow box, between the header and the dashes:
+  //   Previous Interactions:
+  //   Sale 10/17/2026 Justin Long - 7 windows $26,039.00
+  //   No Demo 08/02/2026 Jane Doe
+  //   -----
+  // Everything below the dashes is the confirmer's own typing and is never touched.
+  const HEAD = 'Previous Interactions:';
+  const END = '-----';
+  const BLOCK_RE = /[ \t]*Previous Interactions:[\s\S]*?-{5,}[ \t]*(\r?\n)?/g;
+  const isTextBox = el => el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|)$/i.test(el.getAttribute('type') || '')));
+
+  function buildBlock(entries, quotes) {
+    const lines = entries.map((e, i) => {
+      const q = quotes[i] || {};
+      const extra = [q.units, q.quote].filter(Boolean).join(' ');
+      return [LABEL[e.type], e.date || 'no date', e.dc || 'DC not listed'].join(' ') + (extra ? ' - ' + extra : '');
+    });
+    return [HEAD, ...lines, END].join('\n') + '\n';
+  }
+
+  function setBoxValue(box, v) {
+    let viaTelerik = false;
+    try {
+      const w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+      const ctl = box.id && typeof w.$find === 'function' ? w.$find(box.id) : null;
+      if (ctl && typeof ctl.set_value === 'function') { ctl.set_value(v); viaTelerik = true; }
+    } catch (e) {}
+    if (box.value !== v) box.value = v;
+    // let Enable+ know the box changed, the same as if someone typed it
+    ['input', 'keyup', 'change'].forEach(t => box.dispatchEvent(new Event(t, { bubbles: true })));
+    console.log('[Previous Interactions] typed into the yellow box' + (viaTelerik ? ' (Telerik)' : ''));
+  }
+
+  // ---------- clearing previous interactions someone typed by hand ----------
+  // Removed only when the History has results (so ours replaces them). A line is removed when it is:
+  //  - a header on its own: "Previous Interactions:", "PREV INT", "Prev:", "Previous results - none"
+  //  - starts with Prev/Previous and names a result: "Prev DNS Neera 4w"
+  //  - starts with a result (or a date then a result) and has a date: "DNS 3/26/25 Neera", "3/26/25 - Sale - Scott"
+  //  - right under a typed header and names a result: "3/26/25 Neera Chetty DNS 4 windows"
+  // Everything else (regular notes, "11/20 HO said sale pending…", Set By, window details) stays.
+  const TERM = '(?:cancel+(?:ed)?\\s*sale|sale\\s*cancel+(?:ed)?|cxl(?:\\s*sale)?|demo\\s*no\\s*sale|d\\.?n\\.?s\\.?|no\\s*demo|n\\.?\\/?d\\.?|sale|sold)';
+  const DATE = '\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?';
+  const HAS_DATE = new RegExp('\\b' + DATE + '\\b');
+  const ANY_RESULT = new RegExp('(?:^|[^a-z0-9])' + TERM + '(?![a-z0-9])', 'i');
+  const STARTS_WITH_RESULT = new RegExp('^(?:' + DATE + '\\s*[-:,|]?\\s*)?' + TERM + '(?![a-z0-9])', 'i');
+  const PREV_START = /^prev(?:ious)?\b\.?/i;
+  const HEADER_ONLY = /^(?:prev(?:ious)?\.?(?:\s*(?:interactions?|int\.?|results?|appts?|appointments?|history))?|p\.?\s*i\.?)\s*[:\-=]*\s*(?:none|n\/a|na)?\s*[:\-]*\s*$/i;
+
+  function removeTypedInteractions(text) {
+    const out = [];
+    let inGroup = false, removed = 0;
+    for (const raw of text.split(/\r?\n/)) {
+      const t = raw.replace(/^[\s*•·>\-–—]+/, '').trim();
+      if (!t) { inGroup = false; out.push(raw); continue; }
+      const isHeader = HEADER_ONLY.test(t);
+      const isPrev = !isHeader && t.length < 160 && (
+        (PREV_START.test(t) && ANY_RESULT.test(t)) ||
+        (HAS_DATE.test(t) && STARTS_WITH_RESULT.test(t)) ||
+        (inGroup && ANY_RESULT.test(t)));
+      if (isHeader || isPrev) { removed++; if (isHeader) inGroup = true; continue; }   // only a typed header starts a group
+      inGroup = false;
+      out.push(raw);
+    }
+    return { text: out.join('\n').replace(/\n{3,}/g, '\n\n'), removed };
+  }
+
+  const leadId = () => new URLSearchParams(location.search).get('L') || '';
+  const gmGet = (k, d) => { try { return typeof GM_getValue === 'function' ? GM_getValue(k, d) : d; } catch (e) { return d; } };
+  const gmSet = (k, v) => { try { if (typeof GM_setValue === 'function') GM_setValue(k, v); } catch (e) {} };
+
+  let waitingForBlur = false;
+  function writeBlock(box, block) {
+    // never write while someone is typing in the box; do it as soon as they click out
+    if (document.activeElement === box) {
+      if (!waitingForBlur) { waitingForBlur = true; box.addEventListener('blur', () => { waitingForBlur = false; setTimeout(run, 50); }, { once: true }); }
+      return;
+    }
+    if (leadId() !== initialLeadId || gmGet('sixx-company-updates-enabled-v1',true)!==true) return;
+    const cur = box.value || '';
+    let rest = cur.replace(BLOCK_RE, '');
+    // when we have results to write, clear out previous interactions someone typed by hand (unless undone on this lead)
+    let cleaned = 0;
+    if (block && !gmGet('pi-keep-typed:' + leadId(), false)) {
+      const r = removeTypedInteractions(rest);
+      rest = r.text; cleaned = r.removed;
+    }
+    // a header with no dashes that we couldn't clear — leave the box alone rather than risk a second copy
+    if (rest.includes(HEAD)) { console.warn('[Previous Interactions] header found without the ----- line; not changing the yellow box'); return; }
+    const next = block ? block + rest.replace(/^\s+/, '') : rest.replace(/^\s+/, '');
+    if (next === cur) return;   // already up to date: nothing to change
+    if (next !== cur) {
+      gmSet('pi-backup:' + leadId(), { text: cur, at: new Date().toLocaleString() });   // for "undo cleanup"
+      console.log('[Previous Interactions] cleared ' + cleaned + ' typed previous-interaction line(s)');
+    }
+    setBoxValue(box, next);
+  }
+
+  // Red banner at the top: "Previous interaction found", shown once per lead for 5 seconds
+  let bannerShown = false;
+  function unusedCompanyFoundBanner() {
+    if (bannerShown) return;
+    bannerShown = true;
+    const b = document.createElement('div');
+    b.id = PANEL_ID + '-banner';
+    b.setAttribute('role', 'status');
+    b.textContent = 'Previous interaction found';
+    b.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+      'background:#c62828;color:#fff;font:bold 16px/1.3 Tahoma,Verdana,Segoe UI,sans-serif;padding:10px 22px;' +
+      'border-radius:6px;box-shadow:0 3px 12px rgba(0,0,0,.3);transition:opacity .4s;pointer-events:none';
+    document.body.appendChild(b);
+    setTimeout(() => { b.style.opacity = '0'; setTimeout(() => b.remove(), 450); }, 5000);
+  }
+
+  let crFinished = null;      // set when Contract Ready is done (or not needed)
+  let crNeeded = false, crDecidedRes = null;
+  const crDecided = new Promise(r => { crDecidedRes = r; });   // resolves once we know whether Contract Ready has work to do
+  async function run() {
+    if (building || leadId() !== initialLeadId || gmGet('sixx-company-updates-enabled-v1',true)!==true) return;
+    building = true;
+    try {
+      const entries = scanHistory();
+      if (entries.length) showFoundBanner();
+      const box = findYellowBox();
+      const quotes = await Promise.all(entries.map(e => (e.type !== 'ND' && e.link) ? getQuote(e.link) : null));
+      // let Contract Ready save first (only waits when it actually has something to fix)
+      await Promise.race([crDecided, new Promise(r => setTimeout(r, 2500))]);
+      if (crNeeded && crFinished) await Promise.race([crFinished, new Promise(r => setTimeout(r, 20000))]);
+      // no separate box on the page anymore: everything goes in the yellow box only
+      document.querySelectorAll('[data-pi-panel]').forEach(p => p.remove());
+      if (isTextBox(box)) {
+        if (entries.length) writeBlock(box, buildBlock(entries, quotes));
+        // An empty/partially loaded grid must not erase an existing summary.   // nothing in this lead's History: remove an old block
+      }
+      console.log('[Previous Interactions ' + VERSION + ']', entries.map((e, i) => ({ type: e.type, date: e.date, dc: e.dc, link: e.link, quote: quotes[i] })));
+    } catch (e) {
+      console.error('[Previous Interactions] error', e);
+    } finally { building = false; }
+  }
+
+  // =====================================================================
+  // Contract-ready names
+  // "Albert & Alva LaMontauge" -> First Albert, Last LaMontauge, 2nd Party Alva LaMontauge,
+  // with proper capitals and no stray punctuation. One click on the lead, no trip to the edit screen.
+  // =====================================================================
+  const NAME_SEP = /\s*&\s*|\s+and\s+|\s+\+\s+|\s*\/\s*/i;
+  const TITLE_RE = /^(?:mr|mrs|ms|miss|dr)\.?(?:\s+|$)/i;
+  // not a real name: blanks, junk, or just a title like "Mrs" / "Mr." / "wife"
+  const PLACEHOLDER_RE = /^(?:sho|show|n\/?a|na|none|x+|-+|\.+|same|tbd|unknown|\?+|mr|mrs|ms|miss|mister|missus|dr|sir|madam|wife|husband|spouse|partner|son|daughter)\.?$/i;
+  const FIELD_LABELS = { first: 'First Name', last: 'Last Name', first2: '2nd Party First Name', last2: '2nd Party Last Name' };
+  const ADDRESS_LABELS = { address: 'Address', city: 'City', state: 'State' };
+
+  // street: "45 warren st" -> "45 Warren St", "123 ne 5th ave apt 4b" -> "123 NE 5th Ave Apt 4B"
+  function properAddressWord(w, isStreet) {
+    const core = w.replace(/[.,]+$/, '');
+    if (/^\d+(st|nd|rd|th)$/i.test(core)) return w.toLowerCase();                 // 1st, 22nd, 5th
+    if (/^#?\d+[a-z]?$/i.test(core) || /^\d/.test(core)) return w.toUpperCase();  // 45, 4B, #12A
+    if (isStreet && /^(n|s|e|w|ne|nw|se|sw)$/i.test(core)) return w.toUpperCase(); // directions
+    if (/^p\.?o\.?$/i.test(core)) return 'PO';
+    if (/[a-z]/.test(w) && /[A-Z]/.test(w)) return w;                                // McArthur, LaSalle stay as typed
+    return w.toLowerCase()
+      .replace(/(^|[-'’\/])([a-z])/g, (m, a, b) => a + b.toUpperCase())
+      .replace(/^Mc([a-z])/, (m, c) => 'Mc' + c.toUpperCase());
+  }
+  function properAddress(s, isStreet) {
+    const t = String(s || '').replace(/\s+/g, ' ').trim().replace(/^[\s,.]+|[\s,]+$/g, '');
+    const allCaps = !/[a-z]/.test(t);
+    return t.split(' ').filter(Boolean).map(w => {
+      const SUFFIX = /^(st|ave|av|rd|dr|ln|ct|blvd|pl|hwy|pkwy|cir|ter|trl|cres|apt|ste|unit|way|sq|pt)\.?$/i;
+      if (!allCaps && /^[A-Z]{2,4}\.?$/.test(w) && !SUFFIX.test(w)) return w;   // "7 Line EHS", "RR 2": abbreviations stay (ST/AVE/RD still become St/Ave/Rd)
+      return properAddressWord(w, isStreet);
+    }).join(' ');
+  }
+  const wordsOff = s => String(s || '').split(/\s+/).some(w => {
+    const core = w.replace(/[^A-Za-z]/g, '');
+    if (core.length < 2 || /\d/.test(w) || /^(n|s|e|w|ne|nw|se|sw|po|apt|ste)$/i.test(core)) return false;
+    if (core === core.toUpperCase() && core.length <= 4 && /[a-z]/.test(String(s))) return false;   // abbreviation in a normal-case line
+    return core === core.toLowerCase() || core === core.toUpperCase();
+  });
+  // the street and "City, ST ZIP" lines shown under the name on the lead
+  function addressLines(link) {
+    const box = link.closest('td, th, div, li, p') || link.parentElement;
+    const lines = (box.innerText || box.textContent || '').split(/\n+/).map(clean).filter(Boolean);
+    const name = clean(link.textContent);
+    let ni = lines.findIndex(l => l.indexOf(name) === 0 || l.indexOf(name) > -1);
+    if (ni < 0) ni = 0;
+    const rest = lines.slice(ni + 1, ni + 5);
+    const ci = rest.findIndex(l => /,?\s*[A-Za-z]{2},?\s+(?:\d{5}|[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d)/.test(l));
+    if (ci < 0) return null;
+    return { street: ci >= 1 ? rest[ci - 1] : '', cityLine: rest[ci] };
+  }
+  function addressLooksOff(link) {
+    const a = addressLines(link);
+    if (!a) return false;
+    const m = a.cityLine.match(/^(.*?),?\s*([A-Za-z]{2}),?\s+(?:\d{5}|[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d)/);
+    return wordsOff(a.street) || (m && (wordsOff(m[1]) || m[2] !== m[2].toUpperCase()));
+  }
+
+  function properWord(w) {
+    if (!w) return w;
+    if (/^(?:ii|iii|iv)$/i.test(w)) return w.toUpperCase();
+    if (/^(?:jr|sr)\.?$/i.test(w)) return w.charAt(0).toUpperCase() + w.slice(1, 2).toLowerCase();
+    if (/^O[A-Z][a-z]{2,}$/.test(w)) return "O'" + w.slice(1);                                   // OKeefe -> O'Keefe, OBrien -> O'Brien
+    if (/[a-z]/.test(w) && /[A-Z]/.test(w)) return w.charAt(0).toUpperCase() + w.slice(1);   // LaMontauge, McDonald stay as typed
+    return w.toLowerCase()
+      .replace(/(^|[-'’])([a-z])/g, (m, a, b) => a + b.toUpperCase())
+      .replace(/^Mc([a-z])/, (m, c) => 'Mc' + c.toUpperCase());
+  }
+  function properName(s) {
+    let t = String(s || '').replace(/[^A-Za-z\s'’\-.]/g, ' ').replace(/\s+/g, ' ').trim();
+    while (TITLE_RE.test(t)) t = t.replace(TITLE_RE, '').trim();
+    t = t.replace(/^[\s.'’\-]+|[\s.'’\-]+$/g, '').replace(/\s+/g, ' ');
+    return t.split(' ').filter(Boolean).map(properWord).join(' ');
+  }
+  function nameLooksOff(text) {
+    const t = clean(text).replace(/\+$/, '').trim();
+    if (!t) return false;
+    if (NAME_SEP.test(t) || /[^A-Za-z\s'’\-.]/.test(t) || /\bO[A-Z][a-z]{2,}\b/.test(t)) return true;
+    return t.split(' ').some(w => w.length > 1 && (w === w.toLowerCase() || w === w.toUpperCase()) && !/^(?:ii|iii|iv)$/i.test(w));
+  }
+
+  // what the fields should say
+  // two-word first names that are really one first name: left together
+  const DOUBLE_FIRST = new Set(('mary ann,maryann,mary anne,mary beth,mary jo,mary kay,mary lou,mary ellen,mary jane,mary grace,mary kate,mary catherine,mary margaret,mary alice,mary louise,mary rose,mary frances,mary elizabeth,mary helen,' +
+    'jo ann,jo anne,joann,lee ann,lee anne,leigh ann,ann marie,anne marie,anna marie,ana maria,anna maria,rose marie,rosa maria,jean marie,sue ellen,sarah jane,sara jane,betty jo,betty lou,peggy sue,lou ann,' +
+    'billy joe,billy jo,billy bob,bobby joe,bobby jo,jimmy joe,john paul,john michael,jean paul,jean claude,jean pierre,jean luc,jean marc,' +
+    'maria elena,maria teresa,maria jose,maria luisa,maria del carmen,maria de jesus,maria guadalupe,maria isabel,maria fernanda,maria cristina,maria eugenia,maria victoria,luz maria,ana lucia,ana sofia,' +
+    'jose luis,jose antonio,jose manuel,jose maria,jose carlos,jose angel,juan carlos,juan pablo,juan jose,juan manuel,juan antonio,juan luis,miguel angel,luis alberto,luis miguel,luis fernando,' +
+    'la toya,la donna,de andre,de shawn,de wayne,da shawn,le roy,mc kenzie,san juana').split(','));
+  // "Kathleen Pormento" in First Name -> First "Kathleen", "Pormento" goes in front of the last name; a middle initial is dropped
+  function splitFirst(first, last) {
+    const w = first.split(' ').filter(Boolean);
+    if (w.length < 2) return { first, last };
+    if (DOUBLE_FIRST.has(w.slice(0, 2).join(' ').toLowerCase()) && w.length === 2) return { first, last };
+    if (DOUBLE_FIRST.has(w.slice(0, 3).join(' ').toLowerCase()) && w.length === 3) return { first, last };
+    const keep = DOUBLE_FIRST.has(w.slice(0, 2).join(' ').toLowerCase()) ? 2 : 1;
+    const moved = w.slice(keep).filter(x => !/^[A-Za-z]\.?$/.test(x));   // middle initials are dropped
+    return { first: w.slice(0, keep).join(' '), last: [moved.join(' '), last].filter(Boolean).join(' ') };
+  }
+  function planNameFix(f) {
+    const cur = { first: clean(f.first), last: clean(f.last), first2: clean(f.first2), last2: clean(f.last2) };
+    const parts = cur.first.split(NAME_SEP).map(properName).filter(Boolean);
+    if (!parts.length) return { empty: true, cur };
+    if (parts.length > 2) return { unsure: true, cur };
+    const one = splitFirst(parts[0], properName(cur.last) || cur.last);
+    const next = Object.assign({}, cur, { first: one.first, last: one.last });
+    const blank2 = v => !v || PLACEHOLDER_RE.test(v);
+    // 2nd party is free to fill when its first name is blank/junk/a title and its last name is blank, junk, or the same last name
+    const sameLast = v => v && (v.toLowerCase() === cur.last.toLowerCase() || v.toLowerCase() === (properName(cur.last) || '').toLowerCase());
+    const free2 = blank2(cur.first2) && (blank2(cur.last2) || sameLast(cur.last2) || cur.first2.toLowerCase() === cur.last2.toLowerCase());
+    if (parts.length === 2) {
+      const sp = parts[1].split(' ');
+      const f2 = sp[0], l2 = sp.length > 1 ? sp.slice(1).join(' ') : next.last;
+      if (!free2 && cur.first2.toLowerCase() !== f2.toLowerCase()) return { conflict: true, cur, f2 };
+      next.first2 = f2; next.last2 = l2;
+    } else if (!blank2(cur.first2)) {
+      next.first2 = properName(cur.first2) || cur.first2;
+      next.last2 = properName(cur.last2) || cur.last2;
+    }
+    return { cur, next, changes: Object.keys(next).filter(k => next[k] !== cur[k]) };
+  }
+  // quick preview from the name on the lead ("Albert & Alva LaMontauge")
+  function previewFromLink(text) {
+    const t = clean(text).replace(/\+$/, '').trim();
+    const parts = t.split(NAME_SEP).map(properName).filter(Boolean);
+    if (parts.length === 2) {
+      const a = parts[0].split(' '), b = parts[1].split(' ');
+      const last = b.length > 1 ? b.slice(1).join(' ') : (a.length > 1 ? a.slice(1).join(' ') : '');
+      return (a[0] + ' ' + (a.length > 1 && b.length === 1 ? a.slice(1).join(' ') : last)).trim() + '  ·  2nd party: ' + (b[0] + ' ' + last).trim();
+    }
+    return parts.join(' ');
+  }
+
+  // the customer's name link: a link whose next couple of lines are the street and "City, ST 12345"
+  function textAfter(a, max) {
+    let out = '';
+    const doc = a.ownerDocument;
+    const box = a.closest('td, th, div, li, p') || a.parentElement;
+    const tw = doc.createTreeWalker(box, 4);
+    let started = false, n;
+    while ((n = tw.nextNode())) {
+      if (!started) { if (a.contains(n)) continue; if (a.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING) started = true; else continue; }
+      out += ' ' + n.nodeValue;
+      if (out.length > max) break;
+    }
+    return clean(out);
+  }
+  function findNameLink() {
+    const zip = /\b[A-Za-z]{2},?\s+(?:\d{5}|[A-Za-z]\d[A-Za-z]\s?\d[A-Za-z]\d)\b/;   // US ZIP or Canadian postal code
+    let best = null;
+    for (const a of document.querySelectorAll('a')) {
+      const t = clean(a.textContent);
+      if (!t || t.length > 70 || !/^[A-Za-z][A-Za-z\s&'’.\-\/+,]*$/.test(t) || a.closest('[id^="' + PANEL_ID + '"]')) continue;
+      if (!/[A-Za-z]{2,}/.test(t) || /^(edit|view|save|cancel|delete|history|notes?|map|directions)$/i.test(t)) continue;
+      const after = textAfter(a, 160);
+      if (zip.test(after) && /\d/.test(after.split(zip)[0] || after)) return a;     // street number then City, ST ZIP right after the name
+      if (!best && zip.test(after)) best = a;
+    }
+    return best;
+  }
+  function linkTarget(a) {
+    const href = a.getAttribute('href') || '';
+    const js = (a.getAttribute('onclick') || '') + ' ' + href;
+    let u = '';
+    if (href && !/^(javascript:|#)/i.test(href)) u = href;
+    else { const m = js.match(/['"]([^'"\s]+\.aspx[^'"\s]*|\/[A-Za-z][^'"\s]*\?[^'"\s]*)['"]/); if (m) u = m[1].replace(/&amp;/g, '&'); }
+    if (!u) return '';
+    try { const x = new URL(u, location.href); return x.origin === location.origin ? x.href : ''; } catch (e) { return ''; }
+  }
+
+  // ----- finding the boxes under their labels on the edit screen -----
+  const textInputs = doc => [...doc.querySelectorAll('input')].filter(i => /^(text|)$/i.test(i.getAttribute('type') || ''));
+  function labelEls(doc, label) {
+    const want = label.toLowerCase();
+    const els = [...doc.querySelectorAll('td, th, span, div, b, strong, label, font, p')]
+      .filter(el => clean(el.textContent).replace(/:$/, '').toLowerCase() === want && !el.querySelector('input, select, textarea'));
+    return els.filter(el => !els.some(o => o !== el && el.contains(o)));
+  }
+  function inputUnderLabel(doc, label) {
+    for (const L of labelEls(doc, label)) {
+      const r = L.getBoundingClientRect();
+      if (r.width || r.height) {
+        // by position: the box in the row right under the label, starting at or a little right of it
+        // the first row of boxes under the label, then the box that starts under the label
+        const cands = textInputs(doc).map(i => ({ i, q: i.getBoundingClientRect() }))
+          .filter(({ q }) => q.width && q.top >= r.bottom - 6 && q.top <= r.bottom + 80 && q.left >= r.left - 30 && q.left < r.right);
+        if (cands.length) {
+          const top = Math.min(...cands.map(c => c.q.top));
+          const row = cands.filter(c => c.q.top <= top + 8).sort((x, y) => Math.abs(x.q.left - r.left) - Math.abs(y.q.left - r.left));
+          return row[0].i;
+        }
+      }
+      // by table position (when the screen isn't laid out yet)
+      const td = L.closest('td, th'), tr = td && td.parentElement;
+      if (tr && tr.tagName === 'TR') {
+        let col = 0;
+        for (const c of tr.cells) { if (c === td) break; col += c.colSpan || 1; }
+        for (let n = tr.nextElementSibling, k = 0; n && k < 2; n = n.nextElementSibling, k++) {
+          let at = 0;
+          for (const c of n.cells || []) {
+            if (at + (c.colSpan || 1) > col) { const i = c.querySelector('input'); if (i) return i; break; }
+            at += c.colSpan || 1;
+          }
+        }
+      }
+    }
+    return null;
+  }
+  // EditLead's real box names (from the debug info); the label search below is the backup
+  // Each box exists twice on EditLead (e.g. FirstName and FirstNameFinalStep); the one you see and edit is the FinalStep one.
+  const BOX_NAMES = {
+    first: ['FirstNameFinalStep', 'FirstName'], last: ['LastNameFinalStep', 'LastName'],
+    first2: ['SecondPartyFirstNameFinalStep', 'SecondPartyFirstName'], last2: ['SecondPartyLastNameFinalStep', 'SecondPartyLastName'],
+    address: ['AddressFinalStep', 'Address'], city: ['CityFinalStep', 'City'], state: ['StateFinalStep', 'State']
+  };
+  const byName = (doc, n) => doc.querySelector('input[name="' + n + '"], input[id="' + n + '"], select[name="' + n + '"], select[id="' + n + '"]');
+  const boxShows = el => { try { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch (e) { return false; } };
+  function editFieldsByName(doc) {
+    const out = {};
+    for (const k in BOX_NAMES) {
+      const c = BOX_NAMES[k].map(n => byName(doc, n)).filter(Boolean);
+      // the box on screen wins; then one that has the lead's value; then whichever exists
+      out[k] = c.find(boxShows) || c.find(el => clean(el.value)) || c[0];
+    }
+    return out.first && out.last && out.first2 && out.last2 ? out : null;
+  }
+  // the same box can appear twice (e.g. City and CityFinalStep): keep them in step
+  function twinsOf(doc, k, el) {
+    return (BOX_NAMES[k] || []).map(n => byName(doc, n)).filter(x => x && x !== el);
+  }
+  function editFields(doc) {
+    const named = editFieldsByName(doc);
+    if (named) {
+      for (const k in named) if (!boxShows(named[k])) {
+        const lab = inputUnderLabel(doc, (FIELD_LABELS[k] || ADDRESS_LABELS[k]));
+        if (lab && boxShows(lab)) named[k] = lab;
+      }
+      return named;
+    }
+    const out = {};
+    for (const k in FIELD_LABELS) out[k] = inputUnderLabel(doc, FIELD_LABELS[k]);
+    if (!(out.first && out.last && out.first2 && out.last2)) return null;
+    for (const k in ADDRESS_LABELS) { const i = inputUnderLabel(doc, ADDRESS_LABELS[k]); if (i) out[k] = i; }
+    return out;
+  }
+  function saveButton(doc, fields) {
+    const upd = doc.getElementById('updateButton');
+    if (upd) return upd;
+    return saveButtonByText(doc, fields);
+  }
+  function saveButtonByText(doc, fields) {
+    // look near the name boxes first, then the whole screen
+    let scope = fields.first;
+    while (scope && scope.parentElement && !(scope.contains(fields.first2) && scope.querySelector('input[type=submit], input[type=button], input[type=image], button'))) scope = scope.parentElement;
+    for (const root of [scope, doc]) {
+      if (!root) continue;
+      const btns = [...root.querySelectorAll('input[type=submit], input[type=button], input[type=image], button, a')]
+        .map(b => ({ b, t: clean(b.value || b.getAttribute('value') || b.textContent || b.getAttribute('alt') || b.getAttribute('title') || '') }))
+        .filter(x => x.t && x.t.length < 30);
+      const ok = x => !/logout|log off|cancel|delete|back|continue|store|appointment|note/i.test(x.t + ' ' + (x.b.id || ''));
+      const hit = btns.find(x => ok(x) && /^(save|update|save changes|update lead|save lead|submit)$/i.test(x.t)) || btns.find(x => ok(x) && /\b(save|update|submit)\b/i.test(x.t));
+      if (hit) return hit.b;
+    }
+    return null;
+  }
+  function setField(input, value) {
+    const w = input.ownerDocument.defaultView || window;
+    input.focus && input.focus();
+    input.value = value;
+    ['input', 'change', 'blur'].forEach(t => input.dispatchEvent(new w.Event(t, { bubbles: true })));
+    input.style.backgroundColor = '#d9f7d9';
+  }
+
+  // the edit screen: on this page already (shown by clicking the name), or its own page (loaded out of sight)
+  function waitFor(fn, ms) {
+    return new Promise(res => { const t0 = Date.now(); (function poll() { const v = fn(); if (v || Date.now() - t0 > ms) res(v); else setTimeout(poll, 80); })(); });
+  }
+  function loadFrame(url) {
+    return new Promise((res, rej) => {
+      const f = document.createElement('iframe');
+      f.id = PANEL_ID + '-edit';
+      f.style.cssText = 'position:fixed;left:-20000px;top:0;width:1400px;height:1000px;border:0;opacity:0;pointer-events:none';
+      f.setAttribute('sandbox', 'allow-forms allow-scripts allow-same-origin');   // no pop-ups, can't reload the lead
+      let done = false;
+      const ok = () => { if (!done) { done = true; clearTimeout(timer); clearInterval(poll); res(f); } };
+      const timer = setTimeout(() => { if (!done) { done = true; clearInterval(poll); f.remove(); rej(new Error('edit screen took too long to open')); } }, 25000);
+      f.addEventListener('load', ok, { once: true });
+      if(new URL(url,location.href).origin!==location.origin){clearTimeout(timer);return rej(new Error('Unexpected edit origin'));}
+      f.src = url;
+      document.body.appendChild(f);
+      const poll = setInterval(() => {
+        try { const d = f.contentDocument; if (d && d.location.href !== 'about:blank' && d.readyState !== 'loading') ok(); } catch (e) {}
+      }, 40);
+    });
+  }
+  async function openEditScreen(link) {
+    let fields = editFields(document);
+    if (fields && fields.first.getBoundingClientRect().width) return { doc: document, fields, frame: null };
+    const url = linkTarget(link);
+    if (url && !/^\/lead\/?$/i.test(new URL(url).pathname)) {
+      const frame = await loadFrame(url);
+      fields = await waitFor(() => editFields(frame.contentDocument), 4000);
+      return fields ? { doc: frame.contentDocument, fields, frame } : null;
+    }
+    link.click();                                   // same as clicking the name: shows the edit screen
+    fields = await waitFor(() => { const f = editFields(document); return f && f.first.getBoundingClientRect().width ? f : null; }, 6000) || editFields(document);
+    return fields ? { doc: document, fields, frame: null } : null;
+  }
+
+  // ---------- automatic: fix it in the background when the lead opens ----------
+  let crStatus = 'not run';
+  // Contract Ready banner: a quick red banner like "Previous interaction found" (orange only if Enable+ refuses the save)
+  let crBannerTimer = null;
+  function unusedCompanyContractBanner(text, mode) {     // mode: 'busy' (the quick banner) | 'done' (nothing extra) | 'warn' | 'hide'
+    let b = document.getElementById(PANEL_ID + '-crbanner');
+    if (mode === 'hide-now') { if (b) b.remove(); return; }
+    if (mode === 'hide' || mode === 'done') return;
+    if (!b) { b = document.createElement('div'); b.id = PANEL_ID + '-crbanner'; b.setAttribute('role', 'status'); document.body.appendChild(b); }
+    const below = document.getElementById(PANEL_ID + '-banner');   // sit under "Previous interaction found" if it's showing
+    b.textContent = mode === 'busy' ? 'Contract ready' : text;
+    b.style.cssText = 'position:fixed;top:' + (below ? '58px' : '12px') + ';left:50%;transform:translateX(-50%);z-index:2147483647;' +
+      'background:' + (mode === 'warn' ? '#b35c00' : '#c62828') + ';color:#fff;font:bold 16px/1.3 Tahoma,Verdana,Segoe UI,sans-serif;padding:10px 22px;' +
+      'border-radius:6px;box-shadow:0 3px 12px rgba(0,0,0,.3);transition:opacity .4s;pointer-events:none;max-width:80%;text-align:center';
+    clearTimeout(crBannerTimer);
+    crBannerTimer = setTimeout(() => { b.style.opacity = '0'; setTimeout(() => b.remove(), 450); }, mode === 'warn' ? 7000 : 5000);
+  }
+  const showDoneBanner = (text, warn) => crBanner(text, warn ? 'warn' : 'done');
+  const REFUSAL_RE = /please|required|must|invalid|error|enter |select |missing|not valid|cannot|can't|failed/i;
+
+  // show the fixed name/address on the lead without reloading the page (so nothing being typed is lost)
+  function updateLeadText(link, oldVals, newVals) {
+    const box = link.closest('td, th, div, li, p') || link.parentElement;
+    const swap = (from, to) => {
+      if (!from || !to || from === to) return;
+      const tw = document.createTreeWalker(box, 4);
+      let n;
+      while ((n = tw.nextNode())) if (n.nodeValue.includes(from)) { n.nodeValue = n.nodeValue.replace(from, to); return; }
+    };
+    swap(oldVals.first + ' ' + oldVals.last, newVals.first + ' ' + newVals.last);
+    swap(oldVals.address, newVals.address);
+    swap(oldVals.city, newVals.city);
+    if (oldVals.state !== newVals.state) swap(', ' + oldVals.state + ' ', ', ' + newVals.state + ' ');
+  }
+
+  // what was found on the edit screen (for the debug info)
+  function describeEdit(doc, f, save) {
+    const d = { boxes: {}, save: save ? save.outerHTML.slice(0, 300) : 'not found' };
+    for (const k of Object.keys(f || {})) if (f[k]) d.boxes[k] = (f[k].name || f[k].id || '?') + ' = ' + JSON.stringify(f[k].value);
+    d.buttons = [...doc.querySelectorAll('input[type=submit], input[type=button], input[type=image], button, a[onclick], a[href^="javascript"]')]
+      .map(b => clean(b.value || b.textContent || b.getAttribute('alt') || '') + '  ' + b.outerHTML.slice(0, 160)).filter(x => x.trim()).slice(0, 25);
+    return d;
+  }
+  // keep the edit screen quiet: OK any "are you sure?" and swallow pop-up messages
+  function quietFrame(frame) {
+    try {
+      const w = frame.contentWindow, msgs = [];
+      if (w.__piQuiet) return w.__piQuiet;
+      w.__piQuiet = msgs;
+      w.confirm = m => { msgs.push('confirm: ' + m); return false; }; // Never silently accept an unexpected confirmation.
+      w.alert = m => { msgs.push('alert: ' + m); };
+      w.close = () => { msgs.push('closed'); };
+      // after saving, the edit screen may try to refresh the lead it was opened from: point that at itself instead,
+      // so the lead never reloads under you (anything typed in the yellow box stays)
+      try { w.parent = w; } catch (e) {}
+      try { w.opener = null; } catch (e) {}
+      const net = msgs.net = { pending: 0, done: 0 };
+      try {
+        const X = w.XMLHttpRequest && w.XMLHttpRequest.prototype;
+        if (X) { const send = X.send; X.send = function () { net.pending++; this.addEventListener('loadend', () => { net.pending--; net.done++; }); return send.apply(this, arguments); }; }
+        if (w.fetch) { const f0 = w.fetch; w.fetch = function () { net.pending++; return f0.apply(this, arguments).finally(() => { net.pending--; net.done++; }); }; }
+      } catch (e) {}
+      return msgs;
+    } catch (e) { return []; }
+  }
+
+  // ----- going through the edit screen the way a person does: update/continue, then Submit -----
+  const isVisible = el => {
+    try { const r = el.getBoundingClientRect(), cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; } catch (e) { return false; }
+  };
+  const btnText = b => clean(b.value || b.textContent || b.getAttribute('alt') || b.getAttribute('title') || '');
+  const clickables = doc => {
+    const els = [...doc.querySelectorAll('button, input[type=submit], input[type=button], input[type=image], a, [onclick], [role=button], [class*="btn" i], [class*="button" i]')];
+    // also plain boxes that just say a button word (some screens wire their buttons up without an onclick)
+    doc.querySelectorAll('div, span, td, li').forEach(el => { if (!el.children.length && /^(submit|save|update\s*\/\s*continue|continue)$/i.test(clean(el.textContent))) els.push(el); });
+    return [...new Set(els)].filter(b => isVisible(b) && !b.disabled && btnText(b).length < 40);
+  };
+  const BAD_BTN = /logout|log off|cancel|delete|back|store|edit|appointment|note|close/i;
+  const STEP_BTNS = [/^submit$/i, /update\s*\/\s*continue|update\s*(and|&)\s*continue|save\s*\/\s*continue/i, /^(save|update|save changes|update lead)$/i, /^continue$/i];
+  function nextButton(doc) {
+    const list = clickables(doc).filter(b => !BAD_BTN.test(btnText(b) + ' ' + (b.id || '')));
+    for (const re of STEP_BTNS) { const b = list.find(x => re.test(btnText(x))); if (b) return b; }
+    return null;
+  }
+  function handlerCode(win, el) {
+    const m = (el.getAttribute('onclick') || '').match(/([A-Za-z_$][\w$]*)\s*\(/);
+    if (!m) return '';
+    try { const fn = win[m[1]]; return typeof fn === 'function' ? String(fn).slice(0, 1500) : ''; } catch (e) { return ''; }
+  }
+  const screenSig = doc => { try { return clickables(doc).map(btnText).join('|') + '#' + clean((doc.body || {}).innerText || '').length; } catch (e) { return 'gone'; } };
+  async function submitEdit(frame, detail) {
+    const steps = [];
+    const logs = new Set();
+    for (let step = 0; step < 3; step++) {
+      const doc = frame.contentDocument, win = frame.contentWindow;
+      logs.add(quietFrame(frame));
+      const b = nextButton(doc);
+      if (!b) break;
+      const label = btnText(b);
+      steps.push({ clicked: label, html: b.outerHTML.slice(0, 200), code: handlerCode(win, b) });
+      const before = screenSig(doc);
+      const q = quietFrame(frame), nMsgs = q.length, net = q.net || { pending: 0, done: 0 }, netBefore = net.done;
+      let reloaded = false;
+      frame.addEventListener('load', () => { reloaded = true; }, { once: true });
+      b.click();
+      // done as soon as: the save request comes back, a message pops, the screen closes/changes, or it reloads
+      await waitFor(() => reloaded || q.length > nMsgs || (net.done > netBefore && net.pending === 0) || screenSig(frame.contentDocument) !== before, 8000);
+      await new Promise(r => setTimeout(r, reloaded ? 400 : 150));
+      logs.add(quietFrame(frame));
+      steps[steps.length - 1].result = reloaded ? 'screen reloaded' : (screenSig(frame.contentDocument) !== before ? 'screen changed' : 'nothing changed');
+      if (/^(submit|save|update|save changes|update lead)$/i.test(label)) break;   // that was the final save
+      if (steps[steps.length - 1].result === 'nothing changed') break;
+      // after update/continue: only go on if a separate Submit/Save step showed up (otherwise update/continue was the save)
+      const nb = nextButton(frame.contentDocument);
+      if (!nb || nb === b || (nb.id && nb.id === b.id) || /update\s*\/\s*continue|^continue$/i.test(btnText(nb))) break;
+    }
+    detail.steps = steps;
+    detail.messages = [...logs].flat();
+    return steps.length > 0;
+  }
+
+  let crRunning = false, crSaved = null;
+  function autoContractReady(force) {
+    // finishes as soon as the save is in (the background double-check carries on afterwards)
+    return new Promise(res => { crSaved = res; autoContractReadyInner(force).then(res, res).finally(() => crDecidedRes()); });
+  }
+  async function autoContractReadyInner(force) {
+    if (crRunning || leadId() !== initialLeadId || gmGet('sixx-company-updates-enabled-v1',true)!==true) return;
+    // the name can show up a moment after the lead opens: watch for it for a few seconds
+    const link = findNameLink() || await waitFor(findNameLink, 8000);
+    if (!link) { crStatus = 'name link not found'; return; }
+    const extraWords = clean(link.textContent).replace(/\+$/, '').split(' ').filter(Boolean).length >= 3 && !NAME_SEP.test(link.textContent);
+    const clearlyOff = nameLooksOff(link.textContent) || addressLooksOff(link);
+    if (!clearlyOff && !extraWords) { crStatus = 'already contract ready'; return; }
+    const url = linkTarget(link);
+    if (!url) { crStatus = 'no edit screen address on the name link'; return; }
+    // a lead is tried up to 3 times per name; once it's settled (fixed, nothing to change, needs a hand fix) it's left alone
+    const key = 'pi-cr:' + leadId();
+    const sig = clean(link.textContent) + '|' + ((addressLines(link) || {}).street || '');
+    let rec = gmGet(key, null);
+    if (!rec || typeof rec !== 'object' || rec.sig !== sig || rec.v !== VERSION || force) rec = { sig, tries: 0, v: VERSION };
+    if (rec.final || rec.tries >= 3) { crStatus = 'already tried on this lead: ' + (rec.status || '?'); return; }
+    rec.tries++; rec.at = new Date().toLocaleString();
+    const finish = (status, final, detail) => {
+      crStatus = status; rec.status = status; rec.final = !!final; if (detail) rec.detail = detail; gmSet(key, rec);
+      // the red banner went up right away: if it didn't end in a save, say why (or take it down if nothing needed changing)
+      if (/^fixed|^Enable\+ didn|didn’t stick|^saved, but/.test(status)) return;
+      if (/nothing to change/.test(status)) { crBanner('', 'hide-now'); return; }
+      if (/by hand/.test(status)) { crBanner('Contract ready: fix the name by hand — ' + status.replace(/\s*\(fix the name by hand\)/, ''), 'warn'); return; }
+      crBanner('Contract ready couldn’t finish — ' + status, 'warn');
+    };
+    crRunning = true; crNeeded = true; crDecidedRes();
+    let frame = null, shown = false;
+    if (clearlyOff) { crBanner('', 'busy'); shown = true; }          // quick "Contract ready" banner right away
+    try {
+      frame = await loadFrame(url);
+      const doc = frame.contentDocument;
+      const f = await waitFor(() => editFields(frame.contentDocument), 8000);
+      if (!f) return finish('name boxes not found on the edit screen', false, describeEdit(frame.contentDocument, {}, null));
+      const filled = await waitFor(() => clean(f.first.value) || clean(f.last.value), 15000);
+      if (!filled) return finish('edit screen boxes stayed empty (it didn’t load the lead)', false, describeEdit(frame.contentDocument, f, null));
+      const cur = { first: clean(f.first.value), last: clean(f.last.value), first2: clean(f.first2.value), last2: clean(f.last2.value),
+        address: f.address ? clean(f.address.value) : '', city: f.city ? clean(f.city.value) : '', state: f.state ? clean(f.state.value) : '' };
+      const plan = planNameFix(cur);
+      const next = Object.assign({}, cur);
+      const edits = [];
+      if (!plan.conflict && !plan.unsure) plan.changes.forEach(k => { next[k] = plan.next[k]; edits.push(k); });
+      if (f.address) { const v = properAddress(cur.address, true); if (v && v !== cur.address) { next.address = v; edits.push('address'); } }
+      if (f.city) { const v = properAddress(cur.city, false); if (v && v !== cur.city) { next.city = v; edits.push('city'); } }
+      if (f.state && /^[a-z]{2}$/i.test(cur.state) && cur.state !== cur.state.toUpperCase()) { next.state = cur.state.toUpperCase(); edits.push('state'); }
+      if (plan.empty) return finish('First Name box is empty on the edit screen', false, describeEdit(frame.contentDocument, f, null));
+      const nameNote = plan.conflict ? '2nd party already has someone else' : plan.unsure ? 'more than two names in First Name' : '';
+      const save = saveButton(frame.contentDocument, f);
+      const detail = Object.assign(describeEdit(frame.contentDocument, f, save), { edits: edits.map(k => k + ': ' + JSON.stringify(cur[k]) + ' -> ' + JSON.stringify(next[k])) });
+      if (!edits.length) return finish(nameNote ? nameNote + ' (fix the name by hand)' : 'edit screen already looks right: nothing to change', true, detail);
+      if (!shown) { crBanner('', 'busy'); shown = true; }
+      if(gmGet('sixx-company-updates-enabled-v1',true)!==true||leadId()!==initialLeadId) return finish('lead changed; save cancelled',true,detail);
+      edits.forEach(k => { setField(f[k], next[k]); twinsOf(frame.contentDocument, k, f[k]).forEach(t => { if (clean(t.value) === cur[k] || !clean(t.value)) setField(t, next[k]); }); });
+      if (!(await submitEdit(frame, detail))) return finish('no update/continue or Submit button showing on the edit screen', false, detail);
+      const refusal = (detail.messages || []).find(m => /^alert/.test(m) && REFUSAL_RE.test(m));
+      if (refusal) {
+        const said = refusal.replace(/^alert:\s*/, '');
+        showDoneBanner('Contract ready couldn’t save — Enable+ says: ' + said, true); shown = false;
+        return finish('Enable+ didn’t save it — it said: ' + said, true, detail);
+      }
+      // looks saved: show it on the lead now, then confirm by reopening the edit screen
+      updateLeadText(link, cur, next);
+      if (nameNote) crBanner('Address fixed — fix the name by hand', 'warn');
+      shown = false;
+      finish('fixed (checking): ' + edits.join(', '), false, detail);
+      if (crSaved) crSaved();
+      const check = await loadFrame(url);
+      try {
+        const cf = await waitFor(() => editFields(check.contentDocument), 8000);
+        const cfill = cf && await waitFor(() => clean(cf.first.value) || clean(cf.last.value), 15000);
+        detail.afterSave = cf ? Object.fromEntries(edits.map(k => [k, cf[k] ? clean(cf[k].value) : '?'])) : 'could not re-open the edit screen';
+        if (!cf || !cfill) return finish('saved, but couldn’t double-check it', true, detail);
+        if (edits.some(k => cf[k] && clean(cf[k].value) !== next[k])) {
+          updateLeadText(link, next, cur);   // put the old name back on screen: it didn't save
+          const said = (detail.messages || []).find(m => /^alert/.test(m));
+          showDoneBanner('Contract ready didn’t stick' + (said ? ' — Enable+ says: ' + said.replace(/^alert:\s*/, '') : ''), true);
+          return finish(said ? 'Enable+ didn’t save it — it said: ' + said.replace(/^alert:\s*/, '') : 'clicked update/continue, but Enable+ kept the old values', !!said, detail);
+        }
+      } finally { setTimeout(() => check.remove(), 300); }
+      finish('fixed: ' + edits.join(', ') + (nameNote ? ' (' + nameNote + ')' : ''), true, detail);
+    } catch (e) {
+      finish('error: ' + e.message, false);
+      console.error('[Previous Interactions] contract ready', e);
+    } finally {
+      crRunning = false;
+
+      if (frame) setTimeout(() => frame.remove(), 300);
+    }
+  }
+
+  // re-check when Enable+ refreshes part of the page (history grid, yellow box)
+  let timer = null;
+  new MutationObserver(muts => {
+    muts=muts.filter(m=>!m.target.closest?.('#sixx-property-assistant-test')&&!m.target.parentElement?.closest?.('#sixx-property-assistant-test'));
+    if(!muts.length)return;
+    if (muts.every(m => m.target.closest && (m.target.closest('#' + PANEL_ID) || m.target.closest('#' + PANEL_ID + '-banner') || m.target.closest('#' + PANEL_ID + '-namefix') || m.target === document.body && [...m.addedNodes, ...m.removedNodes].every(n => n.id === PANEL_ID + '-banner')))) return;
+    clearTimeout(timer);
+    timer = setTimeout(run, 700);
+  }).observe(document.body, { childList: true, subtree: true });
+
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Previous Interactions: undo yellow box cleanup on this lead', () => {
+      const box = findYellowBox();
+      const b = gmGet('pi-backup:' + leadId(), null);
+      if (!box || !b || !b.text) { alert('Nothing to undo on this lead.'); return; }
+      gmSet('pi-keep-typed:' + leadId(), true);     // from now on, leave typed lines alone on this lead
+      setBoxValue(box, b.text);
+      setTimeout(run, 100);                          // re-add our block on top, keeping their lines
+      alert('Restored the yellow box from ' + b.at + '. Typed lines on this lead will be left alone from now on.');
+    });
+    GM_registerMenuCommand('Contract Ready: try again on this lead', () => {
+      gmSet('pi-cr:' + leadId(), null);
+      autoContractReady(true).then(() => alert('Contract Ready: ' + crStatus));
+    });
+    GM_registerMenuCommand('Previous Interactions: copy debug info', async () => {
+      const entries = scanHistory();
+      const info = {
+        version: VERSION, url: location.href, yellowBox: (b => b ? { tag: b.tagName, id: b.id, name: b.getAttribute('name'), text: String(b.value || b.textContent || '').slice(0, 600) } : 'not found')(findYellowBox()),
+        resultRowsOnPage: [...document.querySelectorAll('tr')].filter(r => !r.querySelector('table') && [...r.cells].some(c => clean(c.textContent).length < 40 && resultType(c.textContent)))
+          .slice(0, 20).map(r => ({ counted: inLeadHistory(r), text: clean(r.textContent).slice(0, 120), labels: sectionLabels(r).slice(0, 6).map(l => l.slice(0, 80)) })),
+        rows: entries.map(e => ({ type: e.type, date: e.date, dc: e.dc, link: e.link, html: e.row.outerHTML.slice(0, 1500) }))
+      };
+      const first = entries.find(e => e.link);
+      if (first) {
+        try {
+          const html = await fetchResultHtml(first.link);
+          info.resultPageStart = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, '').replace(/\s+/g, ' ').slice(0, 300);
+          const th = html.search(/total\s*house/i);
+          if (th >= 0) info.totalHouseHtml = html.slice(Math.max(0, th - 300), th + 4000);
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+          info.quoteParse = parseQuote(doc);
+          info.totalHouseFields = [...doc.querySelectorAll('[name], [id]')].map(el => el.getAttribute('name') || el.id)
+            .filter(n => /_1[1-6](_|$)|EntryDoors|rbaEntry|Series2/i.test(n)).slice(0, 60)
+            .map(n => n + ' = ' + JSON.stringify(fieldValue(doc, n)));
+          info.quoteFields = fieldPairs(doc).filter(p => /\d/.test(p.value)).slice(0, 60);
+        } catch (e) { info.quoteError = String(e); }
+      }
+      try {
+        const nl = findNameLink();
+        info.nameFix = { link: nl ? nl.outerHTML.slice(0, 600) : 'not found', looksOff: nl ? nameLooksOff(nl.textContent) : null, target: nl ? linkTarget(nl) : '' };
+        info.nameFix.status = crStatus;
+        info.nameFix.lastTry = gmGet('pi-cr:' + leadId(), null);
+        if (nl && linkTarget(nl)) {
+          const fr = await loadFrame(linkTarget(nl));
+          try {
+            const ff = await waitFor(() => editFields(fr.contentDocument), 6000);
+            if (ff) await waitFor(() => clean(ff.first.value) || clean(ff.last.value), 15000);
+            const d = fr.contentDocument;
+            info.nameFix.editScreen = {
+              boxes: ff ? Object.fromEntries(Object.entries(ff).map(([k, i]) => [k, (i.name || i.id) + ' = ' + JSON.stringify(i.value)])) : 'not found',
+              visibleButtons: clickables(d).map(b => btnText(b) + '  ' + b.outerHTML.slice(0, 180)).slice(0, 20),
+              nextButton: (b => b ? btnText(b) : 'none')(nextButton(d)),
+              nextButtonCode: (b => b ? handlerCode(fr.contentWindow, b) : '')(nextButton(d)),
+              otherBoxes: [...d.querySelectorAll('input, select')].filter(i => i.name && (i.value || '').trim() && !/^__/.test(i.name) && i.type !== 'hidden').map(i => i.name + ' = ' + JSON.stringify(String(i.value).slice(0, 40))).slice(0, 40)
+            };
+          } finally { fr.remove(); }
+        }
+        if (nl) { const p = nl.parentElement, cs = getComputedStyle(p); info.nameFix.nameArea = p.tagName + ' ' + (p.className || '') + ' overflow=' + cs.overflow + ' width=' + p.getBoundingClientRect().width; }
+        const f = editFields(document);
+        info.nameFix.boxesOnThisPage = f ? Object.fromEntries(Object.entries(f).map(([k, i]) => [k, (i.name || i.id) + ' = ' + JSON.stringify(i.value)])) : 'none';
+      } catch (e) { info.nameFix = String(e); }
+      const txt = JSON.stringify(info, null, 1);
+      if (typeof GM_setClipboard === 'function') GM_setClipboard(txt); else console.log(txt);
+      alert('Previous Interactions debug info copied. Paste it to Claude if something looks off.');
+    });
+  }
+
+  document.addEventListener('sixx-recheck-company',()=>{run();autoContractReady(true);});
+  document.addEventListener('sixx-undo-company-notes',()=>{const box=findYellowBox(),backup=gmGet('pi-backup:'+leadId(),null);if(box&&backup&&typeof backup.text==='string'){gmSet('pi-keep-typed:'+leadId(),true);gmSet('sixx-company-updates-enabled-v1',false);setBoxValue(box,backup.text);crBanner('Yellow-box backup restored. Automatic lead updates paused.','warn');}else crBanner('No yellow-box backup for this lead.','warn');});
+  run();
+  crFinished = autoContractReady().catch(e => console.error('[Previous Interactions] contract ready', e));
+})();
+  };
+  // Let already-installed company scripts claim their own shared DOM marker first.
+  setTimeout(()=>{
+    if(document.documentElement.hasAttribute('data-pi-loaded'))return;
+    if(navigator.locks?.request){
+      navigator.locks.request('sixx-lead-writer-'+new URLSearchParams(location.search).get('L'),{ifAvailable:true},async lock=>{
+        if(!lock){document.dispatchEvent(new CustomEvent('sixx-company-status',{detail:'Lead updates are owned by another open tab.'}));return;}
+        start();await new Promise(resolve=>window.addEventListener('pagehide',resolve,{once:true}));
+      }).catch(()=>document.dispatchEvent(new CustomEvent('sixx-company-status',{detail:'Automatic lead updates unavailable: writer lock failed.'})));
+    }else{document.dispatchEvent(new CustomEvent('sixx-company-status',{detail:'Automatic lead updates unavailable: browser cannot coordinate duplicate tabs.'}));}
+  },1500);
+})();
+// END BUNDLED COMPANY INTERACTIONS
